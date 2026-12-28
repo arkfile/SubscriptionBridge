@@ -9,11 +9,17 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/arkfile/SubscriptionBridge/internal/hmac"
 	"github.com/arkfile/SubscriptionBridge/internal/protocol"
 	"github.com/arkfile/SubscriptionBridge/internal/store"
+)
+
+const (
+	alertBit1h  uint8 = 1 << 0
+	alertBit24h uint8 = 1 << 1
 )
 
 type Notifier struct {
@@ -25,6 +31,10 @@ type Notifier struct {
 	Clock      func() time.Time
 	Lease      time.Duration
 	RetryAt    func(attemptCount int, now time.Time) time.Time
+	OnAlert    func(threshold string, ev store.OutboundEvent, errClass string)
+
+	alertMu sync.Mutex
+	alerted map[string]uint8
 }
 
 // now returns the notifier clock.
@@ -84,12 +94,14 @@ func (n *Notifier) RunOnce(ctx context.Context) error {
 	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode <= 299:
+		n.clearAlertState(ev.EventID)
 		return n.Store.InTx(ctx, func(tx store.Tx) error {
 			return tx.CompleteOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, tx.Now())
 		})
 	case resp.StatusCode == 408 || resp.StatusCode == 425 || resp.StatusCode == 429 || resp.StatusCode >= 500:
 		return n.retry(ctx, ev, statusClass(resp.StatusCode))
 	case resp.StatusCode >= 400 && resp.StatusCode <= 499:
+		n.clearAlertState(ev.EventID)
 		return n.Store.InTx(ctx, func(tx store.Tx) error {
 			return tx.DeadLetterOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, tx.Now(), statusClass(resp.StatusCode))
 		})
@@ -98,13 +110,15 @@ func (n *Notifier) RunOnce(ctx context.Context) error {
 	}
 }
 
-// retry schedules another delivery attempt using the retry class.
+// retry schedules another delivery attempt using the retry class and emits 1h/24h delay alerts.
 func (n *Notifier) retry(ctx context.Context, ev store.OutboundEvent, class string) error {
+	now := n.now()
+	n.maybeAlert(ev, now, class)
 	nextFn := n.RetryAt
 	if nextFn == nil {
 		nextFn = NextAttempt
 	}
-	next := nextFn(ev.AttemptCount, n.now())
+	next := nextFn(ev.AttemptCount, now)
 	return n.Store.InTx(ctx, func(tx store.Tx) error {
 		err := tx.RetryOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, next, class)
 		if errors.Is(err, store.ErrNotOwned) {
@@ -112,6 +126,60 @@ func (n *Notifier) retry(ctx context.Context, ev store.OutboundEvent, class stri
 		}
 		return err
 	})
+}
+
+func (n *Notifier) maybeAlert(ev store.OutboundEvent, now time.Time, class string) {
+	if ev.CreatedAt.IsZero() {
+		return
+	}
+	age := now.Sub(ev.CreatedAt)
+	if age < time.Hour {
+		return
+	}
+	var emit1h, emit24h bool
+	n.alertMu.Lock()
+	if n.alerted == nil {
+		n.alerted = make(map[string]uint8)
+	}
+	flags := n.alerted[ev.EventID]
+	if age >= time.Hour && (flags&alertBit1h) == 0 {
+		flags |= alertBit1h
+		emit1h = true
+	}
+	if age >= 24*time.Hour && (flags&alertBit24h) == 0 {
+		flags |= alertBit24h
+		emit24h = true
+	}
+	n.alerted[ev.EventID] = flags
+	n.alertMu.Unlock()
+
+	if emit1h {
+		n.emitAlert("1h", ev, class)
+	}
+	if emit24h {
+		n.emitAlert("24h", ev, class)
+	}
+}
+
+func (n *Notifier) emitAlert(threshold string, ev store.OutboundEvent, class string) {
+	if n.Log != nil {
+		n.Log.Warn("outbound_delivery_delayed",
+			"alert_threshold", threshold,
+			"event_id", ev.EventID,
+			"subscription_ref", ev.SubscriptionRef,
+			"attempt_count", ev.AttemptCount,
+			"error_class", class,
+		)
+	}
+	if n.OnAlert != nil {
+		n.OnAlert(threshold, ev, class)
+	}
+}
+
+func (n *Notifier) clearAlertState(eventID string) {
+	n.alertMu.Lock()
+	delete(n.alerted, eventID)
+	n.alertMu.Unlock()
 }
 
 // DeliverBytes signs and posts exact callback bytes once without mutating outbound rows.
@@ -140,6 +208,7 @@ func (n *Notifier) DeliverBytes(ctx context.Context, body []byte) error {
 }
 
 // Loop repeatedly delivers due outbound callbacks until ctx is cancelled.
+// An active delivery attempt is allowed to finish its commit before exiting.
 func (n *Notifier) Loop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -147,8 +216,14 @@ func (n *Notifier) Loop(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		if err := n.RunOnce(ctx); err != nil && n.Log != nil {
-			n.Log.Info("notifier_cycle", "error_class", "internal")
+		if ctx.Err() != nil {
+			return
+		}
+		tickCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+		err := n.RunOnce(tickCtx)
+		cancel()
+		if err != nil && n.Log != nil {
+			n.Log.Warn("notifier_cycle", "error_class", "internal")
 		}
 		select {
 		case <-ctx.Done():

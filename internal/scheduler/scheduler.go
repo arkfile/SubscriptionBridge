@@ -47,6 +47,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) error {
 }
 
 // Loop runs due expire and renew actions until ctx is cancelled.
+// An active tick is allowed to finish its commit before exiting.
 func (s *Scheduler) Loop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 5 * time.Second
@@ -54,7 +55,12 @@ func (s *Scheduler) Loop(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		_ = s.RunOnce(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		tickCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		_ = s.RunOnce(tickCtx)
+		cancel()
 		select {
 		case <-ctx.Done():
 			return
