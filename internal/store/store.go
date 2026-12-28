@@ -56,6 +56,8 @@ type Tx interface {
 	ClaimProcessorEvent(family, id string, processingKey string, now time.Time, lease time.Duration) (ProcessorEvent, ProcessingLease, error)
 	FinishProcessorEvent(family, id, claimToken string, fence int64, state string, subRef *string, now time.Time) error
 	ReleaseProcessorLease(key, claimToken string, fence int64) error
+	GetProcessingLease(key string) (ProcessingLease, error)
+	ListDueProcessorEvents(now time.Time, limit int) ([]ProcessorEvent, error)
 
 	InsertAction(a ScheduledAction) error
 	GetAction(id string) (ScheduledAction, error)

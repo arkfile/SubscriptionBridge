@@ -90,6 +90,7 @@ func main() {
 		defer t.Stop()
 		for {
 			_ = eng.SweepCheckouts(ctx)
+			_ = eng.ReclaimProcessorEvents(ctx)
 			select {
 			case <-ctx.Done():
 				return

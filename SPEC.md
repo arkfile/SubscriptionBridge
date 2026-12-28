@@ -342,7 +342,7 @@ pending ──(provider expiry/abandonment)────► expired
 pending ──(browser cancellation)───────────► canceled
 ```
 
-At first acceptance, set `expires_at` to token `exp + 300s` as the maximum `creating` deadline. When the provider returns a live session, configure that provider session to expire at a bridge-selected bounded time and atomically replace `expires_at` with the same instant before redirecting. A sweeper expires `creating` or `pending` rows at that deadline under a row lock. Provider completion and expiry racing at the boundary serialize on the checkout row; an authenticated authoritative completion already accepted by the provider wins only if the provider reports it effective no later than the configured session expiry.
+At first acceptance, set `expires_at` to token `exp + 300s` as the maximum `creating` deadline. When the provider returns a live session, configure that provider session to expire one hour after creation (never less than 30 minutes and never more than 24 hours) and atomically replace `expires_at` with the same instant before redirecting. A sweeper expires `creating` or `pending` rows at that deadline under a row lock. Provider completion and expiry racing at the boundary serialize on the checkout row; an authenticated authoritative completion already accepted by the provider wins only if the provider reports it effective no later than the configured session expiry.
 
 ### 7.2 Subscription (`sb_subscriptions.status`)
 
@@ -754,7 +754,7 @@ plans:
 
 ## 10. Stripe adapter (v1)
 
-Use Stripe Checkout **subscription mode** and Billing Portal.
+Use Stripe Checkout **subscription mode** and Billing Portal. Pin a current Stripe API version on every request with `Stripe-Version`. Map Basil subscription-item periods and invoice `parent.subscription_details.subscription`, and accept legacy top-level period and `invoice.subscription` fields from older webhook endpoint versions. Fail closed if an active, trialing, past_due, or canceled subscription has no usable period.
 
 **Checkout session**
 
@@ -798,7 +798,9 @@ Adyen v1 is a complete bridge-scheduled subscription implementation. The initial
 **Initial checkout**
 
 - Generate a bridge-only `shopperReference` (`sbr_<random>`), never a username, email, or consumer identifier.
-- Set `reference=checkout_id`, `storePaymentMethod=true`, `shopperInteraction=Ecommerce`, and `recurringProcessingModel=Subscription`.
+- Create a Hosted Checkout session on Checkout API v72 or later with `mode=hosted`, `reference=checkout_id`, `storePaymentMethod=true`, `storePaymentMethodMode=enabled`, `shopperInteraction=Ecommerce`, and `recurringProcessingModel=Subscription`.
+- Redirect only to the nonempty hosted checkout `url`. Never substitute the consumer `return_url` for a missing hosted URL.
+- Payment-method replacement stays on the existing Drop-in portal path and does not use hosted first-checkout mode.
 - Set amount/currency and `merchantAccount` only from the immutable plan configuration.
 - Create the Adyen session with the checkout row's stable provider idempotency key. Exact `/v1/start` retries resume that operation; ambiguous transport results never allocate another key.
 - Permit only HTTPS return URLs previously signed in the consumer token.
@@ -865,7 +867,7 @@ Resolve `adyen.contract_changed` only by a unique match of its `processor_paymen
 
 **Bridge-hosted portal**
 
-The signed `/v1/portal` route renders a bridge page that supports cancel-at-period-end, immediate cancel (operator-policy controlled), and payment-method replacement through Adyen Drop-in. CSRF protection and the short-lived portal token are mandatory. Shopper references, `subscription_ref`, and other processor identifiers must not appear as page chrome or in URLs. Drop-in requires a Checkout `session.id` and `sessionData` in page JSON; those values must not be displayed as readable chrome.
+The signed `/v1/portal` route renders a bridge page that supports cancel-at-period-end, immediate cancel (operator-policy controlled by `BRIDGE_IMMEDIATE_CANCEL_ENABLED`, default false), and payment-method replacement through Adyen Drop-in. The hosted portal HTML sets `Referrer-Policy: no-referrer` and a restrictive Content-Security-Policy. CSRF protection and the short-lived portal token are mandatory. Shopper references, `subscription_ref`, and other processor identifiers must not appear as page chrome or in URLs. Drop-in requires a Checkout `session.id` and `sessionData` in page JSON; those values must not be displayed as readable chrome.
 
 Payment-method replacement creates a Checkout Session for the **existing** shopper reference with `storePaymentMethod=true`, `shopperInteraction=Ecommerce`, `recurringProcessingModel=Subscription`, and a zero-value amount so the replacement does not collect a plan charge. The Adyen merchant reference uses the operational `sbpm_` prefix and is not a consumer protocol identifier. Session metadata carries the original `checkout_id` so a later `AUTHORISATION` webhook can be normalized as `adyen.initial_authorisation` without allocating a new shopper. A successful replacement re-encrypts the new stored-payment-method reference onto the subscription, clears `automatic_charging_blocked`, writes an operator audit row, and does not emit a consumer callback.
 
@@ -910,6 +912,7 @@ BRIDGE_DUNNING_TERMINATION_DELAY=0s
 BRIDGE_ADYEN_RESOLUTION_DEADLINE=144h
 BRIDGE_PROVIDER_PAYLOAD_QUARANTINE_ENABLED=false
 BRIDGE_PROVIDER_PAYLOAD_QUARANTINE_MAX_RETENTION=168h
+BRIDGE_IMMEDIATE_CANCEL_ENABLED=false
 ```
 
 `ADYEN_CLIENT_KEY` is Adyen's public client key used by Drop-in on the hosted portal. It is required when any configured plan selects Adyen and may appear in the portal page. It is not a substitute for `ADYEN_API_KEY`.
@@ -1091,7 +1094,7 @@ subscription-bridge/
 
 ## 20. Status
 
-**Greenfield — protocol, store, engine, notifier, scheduler, HTTP API, Stripe and Adyen adapters, operator CLI, and deploy artifacts are in this repository.** Arkfile's consumer implements current protocol v1 and passes the canonical fixture tests. Complete both provider conformance suites against live test platforms, PostgreSQL integration tests, and operator runbooks before a production release.
+**Greenfield — protocol, store, engine, notifier, scheduler, HTTP API, Stripe and Adyen adapters, operator CLI, and deploy artifacts are in this repository.** Arkfile's consumer implements current protocol v1 and passes the canonical fixture tests. Local fixture tests can exercise adapter mapping, but live Stripe and Adyen test-platform checkout, webhook, renewal, cancel, and portal cycles are still required before a production release. Do not treat this repository as production-ready until those live processor cycles pass.
 
 ---
 

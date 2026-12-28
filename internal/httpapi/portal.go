@@ -97,11 +97,12 @@ func (s *Server) renderAdyenPortal(w http.ResponseWriter, r *http.Request, token
 			}
 		}
 	}
-	s.writeAdyenPortalPage(w, token, claims.ReturnURL, cfg)
+	immediate := s.Engine != nil && s.Engine.Config.ImmediateCancelEnabled
+	s.writeAdyenPortalPage(w, token, claims.ReturnURL, cfg, immediate)
 }
 
 // writeAdyenPortalPage renders cancel forms and the Drop-in host without processor identifiers as chrome.
-func (s *Server) writeAdyenPortalPage(w http.ResponseWriter, token, returnURL string, cfg portalDropinConfig) {
+func (s *Server) writeAdyenPortalPage(w http.ResponseWriter, token, returnURL string, cfg portalDropinConfig, immediateCancel bool) {
 	csrf := csrfFromToken(token)
 	cfgJSON, err := json.Marshal(cfg)
 	if err != nil {
@@ -115,6 +116,15 @@ func (s *Server) writeAdyenPortalPage(w http.ResponseWriter, token, returnURL st
 	escRet := html.EscapeString(returnURL)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	cdnHost := "https://checkoutshopper-test.cdn.adyen.com"
+	connectHost := "https://checkoutshopper-test.adyen.com"
+	if cfg.Environment == "live" {
+		cdnHost = "https://checkoutshopper-live.cdn.adyen.com"
+		connectHost = "https://checkoutshopper-live.adyen.com"
+	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' "+cdnHost+"; style-src 'self' 'unsafe-inline' "+cdnHost+"; img-src 'self' data: "+cdnHost+"; connect-src 'self' "+connectHost+" "+cdnHost+"; frame-src "+cdnHost+" "+connectHost+"; base-uri 'none'; form-action 'self'")
 	page := `<!DOCTYPE html><html lang="en"><head>` +
 		`<meta charset="utf-8">` +
 		`<meta name="viewport" content="width=device-width, initial-scale=1">` +
@@ -136,14 +146,16 @@ func (s *Server) writeAdyenPortalPage(w http.ResponseWriter, token, returnURL st
 		`<input type="hidden" name="csrf" value="` + escCSRF + `">` +
 		`<input type="hidden" name="return_url" value="` + escRet + `">` +
 		`<input type="hidden" name="mode" value="period_end">` +
-		`<button type="submit" class="btn-secondary">Cancel at period end</button></form>` +
-		`<form method="post" action="/v1/portal/cancel">` +
-		`<input type="hidden" name="token" value="` + escTok + `">` +
-		`<input type="hidden" name="csrf" value="` + escCSRF + `">` +
-		`<input type="hidden" name="return_url" value="` + escRet + `">` +
-		`<input type="hidden" name="mode" value="immediate">` +
-		`<button type="submit" class="danger-button">Cancel immediately</button></form>` +
-		`</div></section>` +
+		`<button type="submit" class="btn-secondary">Cancel at period end</button></form>`
+	if immediateCancel {
+		page += `<form method="post" action="/v1/portal/cancel">` +
+			`<input type="hidden" name="token" value="` + escTok + `">` +
+			`<input type="hidden" name="csrf" value="` + escCSRF + `">` +
+			`<input type="hidden" name="return_url" value="` + escRet + `">` +
+			`<input type="hidden" name="mode" value="immediate">` +
+			`<button type="submit" class="danger-button">Cancel immediately</button></form>`
+	}
+	page += `</div></section>` +
 		`<a class="return-link" href="` + escRet + `">Return to application</a>` +
 		`</main>` +
 		`<script type="application/json" id="portal-config">` + string(cfgJSON) + `</script>` +

@@ -19,13 +19,14 @@ import (
 	"github.com/arkfile/SubscriptionBridge/internal/protocol"
 )
 
-const APIVersion = "v71"
+const APIVersion = "v72"
 
 type Adapter struct {
 	APIKey      string
 	HMACKey     string
 	Environment string
 	LivePrefix  string
+	BaseURL     string
 	Client      *http.Client
 }
 
@@ -45,6 +46,9 @@ func (a *Adapter) Family() string { return protocol.ProcessorAdyen }
 
 // CheckoutEndpoint returns the test or live Checkout API base URL.
 func (a *Adapter) CheckoutEndpoint() string {
+	if a.BaseURL != "" {
+		return strings.TrimRight(a.BaseURL, "/") + "/checkout/" + APIVersion
+	}
 	if a.Environment == "live" {
 		return fmt.Sprintf("https://%s-checkout-live.adyenpayments.com/checkout/%s", a.LivePrefix, APIVersion)
 	}
@@ -64,22 +68,33 @@ func (a *Adapter) CreateCheckout(ctx context.Context, request adapters.CheckoutR
 		"countryCode":              request.CountryCode,
 		"shopperReference":         request.ShopperRef,
 		"storePaymentMethod":       true,
+		"storePaymentMethodMode":   "enabled",
 		"shopperInteraction":       "Ecommerce",
 		"recurringProcessingModel": "Subscription",
+		"mode":                     "hosted",
 		"metadata":                 map[string]string{"checkout_id": request.CheckoutID},
 	}
+	if !request.ExpiresAt.IsZero() {
+		payload["expiresAt"] = request.ExpiresAt.UTC().Format(time.RFC3339)
+	}
 	var out struct {
-		ID  string `json:"id"`
-		URL string `json:"url"`
+		ID        string `json:"id"`
+		URL       string `json:"url"`
+		ExpiresAt string `json:"expiresAt"`
 	}
 	if err := a.postJSON(ctx, a.CheckoutEndpoint()+"/sessions", request.IdempotencyKey, payload, &out); err != nil {
 		return adapters.CheckoutResult{Uncertain: adapters.IsTimeout(err)}, err
 	}
-	redirect := out.URL
-	if redirect == "" {
-		redirect = request.ReturnURL
+	if out.URL == "" || out.ID == "" {
+		return adapters.CheckoutResult{}, fmt.Errorf("adyen hosted checkout url missing")
 	}
-	return adapters.CheckoutResult{RedirectURL: redirect, ProcessorCheckoutID: out.ID, ExpiresAt: request.ExpiresAt}, nil
+	expires := request.ExpiresAt
+	if out.ExpiresAt != "" {
+		if parsed, err := time.Parse(time.RFC3339, out.ExpiresAt); err == nil {
+			expires = parsed.UTC().Truncate(time.Second)
+		}
+	}
+	return adapters.CheckoutResult{RedirectURL: out.URL, ProcessorCheckoutID: out.ID, ExpiresAt: expires}, nil
 }
 
 // CreatePaymentUpdateSession creates a Checkout Session for Drop-in on the existing shopper.
@@ -141,10 +156,16 @@ func (a *Adapter) ParseWebhook(_ context.Context, _ http.Header, body []byte) ([
 		merchantRef, _ := item["merchantReference"].(string)
 		add, _ := item["additionalData"].(map[string]any)
 		id := strings.Join([]string{psp, eventCode, stringify(item["success"]), orig}, ":")
+		occurred := time.Now().UTC().Truncate(time.Second)
+		if rawDate, _ := item["eventDate"].(string); rawDate != "" {
+			if parsed, err := time.Parse(time.RFC3339, rawDate); err == nil {
+				occurred = parsed.UTC().Truncate(time.Second)
+			}
+		}
 		fields := map[string]any{
 			"processor_payment_id": psp,
 			"provider_status":      eventCode,
-			"provider_occurred_at": time.Now().UTC().Truncate(time.Second).Format(time.RFC3339),
+			"provider_occurred_at": occurred.Format(time.RFC3339),
 			"success":              success,
 		}
 		kind := adapters.KindAdyenOperationalAdjustment
@@ -176,13 +197,16 @@ func (a *Adapter) ParseWebhook(_ context.Context, _ http.Header, body []byte) ([
 			ProviderEventType: eventCode,
 			NormalizedKind:    kind,
 			PayloadHash:       sum,
-			OccurredAt:        time.Now().UTC(),
+			OccurredAt:        occurred,
 			Fields:            fields,
 		}
 		if success && eventCode == "AUTHORISATION" && kind == adapters.KindAdyenInitialAuthorisation {
 			if tok := storedPaymentMethodID(add); tok != "" {
 				n.SensitivePlain = []byte(tok)
 			}
+		}
+		if err := adapters.ValidateNormalizedFields(kind, fields); err != nil {
+			return nil, err
 		}
 		out = append(out, n)
 	}
@@ -341,13 +365,19 @@ func (a *Adapter) sendExact(ctx context.Context, endpoint, idemp string, body []
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-Key", a.APIKey)
-	req.Header.Set("Idempotency-Key", idemp)
+	req.Header.Set("Idempotency-Key", protocol.BoundAdyenIdempotencyKey(idemp))
 	resp, err := a.Client.Do(req)
 	if err != nil {
 		return adapters.RenewalResult{Uncertain: true}, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, protocol.MaxProviderResponseBytes+1))
+	if err != nil {
+		return adapters.RenewalResult{Uncertain: true}, err
+	}
+	if int64(len(raw)) > protocol.MaxProviderResponseBytes {
+		return adapters.RenewalResult{Uncertain: true}, fmt.Errorf("adyen response too large")
+	}
 	if resp.StatusCode >= 500 || resp.StatusCode == 0 {
 		return adapters.RenewalResult{Uncertain: true}, fmt.Errorf("adyen http %d", resp.StatusCode)
 	}
@@ -383,20 +413,27 @@ func (a *Adapter) postJSON(ctx context.Context, url, idemp string, payload any, 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-API-Key", a.APIKey)
 	if idemp != "" {
-		req.Header.Set("Idempotency-Key", idemp)
+		req.Header.Set("Idempotency-Key", protocol.BoundAdyenIdempotencyKey(idemp))
 	}
 	resp, err := a.Client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	raw, err = io.ReadAll(io.LimitReader(resp.Body, protocol.MaxProviderResponseBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > protocol.MaxProviderResponseBytes {
+		return fmt.Errorf("adyen response too large")
+	}
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("adyen http %d", resp.StatusCode)
 	}
 	if dest == nil {
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(dest)
+	return json.Unmarshal(raw, dest)
 }
 
 // AcceptanceResponse is the required Adyen notification acknowledgement body.

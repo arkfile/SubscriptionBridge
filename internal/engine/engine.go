@@ -156,6 +156,9 @@ func (e *Engine) StartCheckout(ctx context.Context, token string) (StartResult, 
 	if res.Uncertain {
 		return StartResult{}, fmt.Errorf("provider timeout")
 	}
+	if res.RedirectURL == "" {
+		return StartResult{}, fmt.Errorf("provider checkout url missing")
+	}
 	err = e.Store.InTx(ctx, func(tx store.Tx) error {
 		c, err := tx.GetCheckoutForUpdate(claims.CheckoutID)
 		if err != nil {
@@ -189,6 +192,9 @@ func (e *Engine) checkoutRequest(c store.Checkout, plan config.Plan, family stri
 		CountryCode:     plan.Adyen.CountryCode,
 		PublicBaseURL:   e.Config.PublicURL,
 		ExpiresAt:       c.ExpiresAt,
+	}
+	if c.Status == protocol.CheckoutCreating {
+		req.ExpiresAt = protocol.TruncateUTC(e.now().Add(protocol.CheckoutSessionTTL))
 	}
 	if c.ProcessorShopperReference != nil {
 		req.ShopperRef = *c.ProcessorShopperReference
@@ -372,6 +378,9 @@ func (e *Engine) IngestAndProcess(ctx context.Context, family string, headers ht
 
 // processNormalized leases a provider event, observes provider state, then commits transitions.
 func (e *Engine) processNormalized(ctx context.Context, ad adapters.ProcessorAdapter, ev adapters.NormalizedEvent) error {
+	if err := adapters.ValidateNormalizedFields(ev.NormalizedKind, ev.Fields); err != nil {
+		return err
+	}
 	now := e.now()
 	actionID, err := newUUID()
 	if err != nil {
@@ -395,17 +404,37 @@ func (e *Engine) processNormalized(ctx context.Context, ad adapters.ProcessorAda
 		row.SensitiveNonce = nonce
 		row.SensitiveKeyVersion = &ver
 	}
-	var inserted bool
+	var stored store.ProcessorEvent
 	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
-		var err error
-		inserted, err = tx.InsertProcessorEvent(row)
-		return err
+		inserted, err := tx.InsertProcessorEvent(row)
+		if err != nil {
+			return err
+		}
+		if inserted {
+			stored = row
+			return nil
+		}
+		existing, err := tx.GetProcessorEvent(ev.ProcessorFamily, ev.ProcessorEventID)
+		if err != nil {
+			return err
+		}
+		stored = existing
+		return nil
 	}); err != nil {
 		return err
 	}
-	if !inserted {
+	switch stored.ProcessingState {
+	case "processed", "quarantined", "manual_review":
 		return nil
 	}
+	if stored.ProcessingState == "running" && stored.LeaseUntil != nil && stored.LeaseUntil.After(now) {
+		return store.ErrConflict
+	}
+	return e.finishNormalized(ctx, ad, ev, now)
+}
+
+// finishNormalized claims, observes, and commits one already-ingested provider event.
+func (e *Engine) finishNormalized(ctx context.Context, ad adapters.ProcessorAdapter, ev adapters.NormalizedEvent, now time.Time) error {
 	processingKey := processingKeyFor(ev)
 	var lease store.ProcessingLease
 	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
@@ -418,6 +447,19 @@ func (e *Engine) processNormalized(ctx context.Context, ad adapters.ProcessorAda
 	state, err := e.observeProvider(ctx, ad, ev)
 	if err != nil {
 		e.logger().Info("provider_observe_failed", "family", ev.ProcessorFamily)
+		_ = e.Store.InTx(ctx, func(tx store.Tx) error {
+			cur, getErr := tx.GetProcessorEvent(ev.ProcessorFamily, ev.ProcessorEventID)
+			if getErr != nil {
+				return getErr
+			}
+			if cur.ClaimToken == nil || lease.ClaimToken == nil || *cur.ClaimToken != *lease.ClaimToken || cur.FencingToken != lease.FencingToken {
+				return nil
+			}
+			if finErr := tx.FinishProcessorEvent(ev.ProcessorFamily, ev.ProcessorEventID, *cur.ClaimToken, cur.FencingToken, "pending", nil, now); finErr != nil {
+				return finErr
+			}
+			return tx.ReleaseProcessorLease(processingKey, *lease.ClaimToken, lease.FencingToken)
+		})
 		return err
 	}
 	return e.Store.InTx(ctx, func(tx store.Tx) error {
@@ -425,20 +467,30 @@ func (e *Engine) processNormalized(ctx context.Context, ad adapters.ProcessorAda
 		if err != nil {
 			return err
 		}
+		leaseRow, err := tx.GetProcessingLease(processingKey)
+		if err != nil {
+			return err
+		}
 		if cur.ProcessingState != "running" || cur.ClaimToken == nil || lease.ClaimToken == nil || *cur.ClaimToken != *lease.ClaimToken || cur.FencingToken != lease.FencingToken {
-			return nil
+			return store.ErrNotOwned
+		}
+		if leaseRow.Status != "running" || leaseRow.ClaimToken == nil || *leaseRow.ClaimToken != *lease.ClaimToken || leaseRow.FencingToken != lease.FencingToken {
+			return store.ErrNotOwned
+		}
+		if leaseRow.LeaseUntil == nil || !leaseRow.LeaseUntil.After(now) || cur.LeaseUntil == nil || !cur.LeaseUntil.After(now) {
+			return store.ErrNotOwned
 		}
 		subRef, applyErr := e.applyObservation(tx, ev, state, now)
 		if applyErr != nil {
-			state := ""
+			terminal := ""
 			switch {
 			case errors.Is(applyErr, errUnknownStripePrice):
-				state = "quarantined"
+				terminal = "quarantined"
 			case errors.Is(applyErr, errManualReview):
-				state = "manual_review"
+				terminal = "manual_review"
 			}
-			if state != "" {
-				if err := tx.FinishProcessorEvent(ev.ProcessorFamily, ev.ProcessorEventID, *cur.ClaimToken, cur.FencingToken, state, subRef, now); err != nil {
+			if terminal != "" {
+				if err := tx.FinishProcessorEvent(ev.ProcessorFamily, ev.ProcessorEventID, *cur.ClaimToken, cur.FencingToken, terminal, subRef, now); err != nil {
 					return err
 				}
 				return tx.ReleaseProcessorLease(processingKey, *lease.ClaimToken, lease.FencingToken)
@@ -452,12 +504,66 @@ func (e *Engine) processNormalized(ctx context.Context, ad adapters.ProcessorAda
 	})
 }
 
+// ReclaimProcessorEvents finishes pending or expired-lease provider events.
+func (e *Engine) ReclaimProcessorEvents(ctx context.Context) error {
+	now := e.now()
+	var due []store.ProcessorEvent
+	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
+		var err error
+		due, err = tx.ListDueProcessorEvents(now, 32)
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, row := range due {
+		ad, err := e.adapter(row.ProcessorFamily)
+		if err != nil {
+			return err
+		}
+		ev, err := e.eventFromStored(row)
+		if err != nil {
+			e.logger().Info("provider_reclaim_skipped", "family", row.ProcessorFamily)
+			continue
+		}
+		if err := e.finishNormalized(ctx, ad, ev, now); err != nil && !errors.Is(err, store.ErrConflict) && !errors.Is(err, store.ErrNotOwned) {
+			e.logger().Info("provider_reclaim_failed", "family", row.ProcessorFamily)
+		}
+	}
+	return nil
+}
+
+// eventFromStored rebuilds a normalized event from the durable provider-event row.
+func (e *Engine) eventFromStored(row store.ProcessorEvent) (adapters.NormalizedEvent, error) {
+	kind := adapters.KindFromStored(row.ProcessorFamily, row.ProviderEventType, row.NormalizedFields)
+	if err := adapters.ValidateNormalizedFields(kind, row.NormalizedFields); err != nil {
+		return adapters.NormalizedEvent{}, err
+	}
+	var hash [32]byte
+	copy(hash[:], row.PayloadHash)
+	ev := adapters.NormalizedEvent{
+		ProcessorFamily:   row.ProcessorFamily,
+		ProcessorEventID:  row.ProcessorEventID,
+		ProviderEventType: row.ProviderEventType,
+		NormalizedKind:    kind,
+		PayloadHash:       hash,
+		Fields:            row.NormalizedFields,
+	}
+	if len(row.SensitiveCiphertext) > 0 && e.Box != nil && row.SensitiveKeyVersion != nil {
+		plain, err := e.Box.Open(row.SensitiveCiphertext, row.SensitiveNonce, envelope.AAD("provider-sensitive", row.ProcessorEventID), *row.SensitiveKeyVersion)
+		if err != nil {
+			return adapters.NormalizedEvent{}, err
+		}
+		ev.SensitivePlain = plain
+	}
+	return ev, nil
+}
+
 // processingKeyFor derives the Stripe/Adyen processing-lease key for an event.
 func processingKeyFor(ev adapters.NormalizedEvent) string {
-	if v, ok := ev.Fields["checkout_id"].(string); ok && v != "" {
+	if v, ok := ev.Fields["processor_subscription_id"].(string); ok && v != "" {
 		return v
 	}
-	if v, ok := ev.Fields["processor_subscription_id"].(string); ok && v != "" {
+	if v, ok := ev.Fields["checkout_id"].(string); ok && v != "" {
 		return v
 	}
 	if v, ok := ev.Fields["attempt_reference"].(string); ok && v != "" {
@@ -503,15 +609,15 @@ func (e *Engine) applyStripe(tx store.Tx, ev adapters.NormalizedEvent, state *ad
 		return nil, nil
 	}
 	checkoutID, _ := ev.Fields["checkout_id"].(string)
+	if checkoutID == "" {
+		checkoutID = state.CheckoutID
+	}
 	var sub store.Subscription
 	var err error
 	if state.ProcessorSubID != "" {
 		sub, err = tx.GetSubscriptionByProcessor(protocol.ProcessorStripe, state.ProcessorSubID)
 	}
 	if errors.Is(err, store.ErrNotFound) || sub.SubscriptionRef == "" {
-		if checkoutID == "" {
-			checkoutID, _ = ev.Fields["checkout_id"].(string)
-		}
 		if checkoutID != "" {
 			sub, err = tx.GetSubscriptionByCheckout(checkoutID)
 		}
@@ -525,6 +631,9 @@ func (e *Engine) applyStripe(tx store.Tx, ev adapters.NormalizedEvent, state *ad
 			return nil, err
 		}
 		if state.Status != protocol.StatusActive && state.Status != protocol.StatusTrialing {
+			return nil, nil
+		}
+		if !checkoutCompletionAllowed(co, state.CurrentPeriodStart, now) {
 			return nil, nil
 		}
 		ref, err := protocol.NewSubscriptionRef()
@@ -587,6 +696,9 @@ func (e *Engine) applyAdyenInitial(tx store.Tx, ev adapters.NormalizedEvent, now
 	}
 	if co.Status == protocol.CheckoutCompleted && co.SubscriptionRef != nil {
 		return e.replaceStoredPaymentMethod(tx, *co.SubscriptionRef, ev, now)
+	}
+	if !checkoutCompletionAllowed(co, now, now) {
+		return nil, nil
 	}
 	ref, err := protocol.NewSubscriptionRef()
 	if err != nil {
@@ -828,6 +940,32 @@ func (e *Engine) applyAdyenContract(tx store.Tx, ev adapters.NormalizedEvent, no
 // CancelAtPeriodEnd asks the processor (when applicable) and records canceled-through-period-end.
 func (e *Engine) CancelAtPeriodEnd(ctx context.Context, ref string) error {
 	now := e.now()
+	var family, processorSub string
+	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
+		sub, err := tx.GetSubscription(ref)
+		if err != nil {
+			return err
+		}
+		family = sub.ProcessorFamily
+		if sub.ProcessorSubscriptionID != nil {
+			processorSub = *sub.ProcessorSubscriptionID
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if family == protocol.ProcessorStripe {
+		if processorSub == "" {
+			return fmt.Errorf("stripe subscription id missing")
+		}
+		ad, err := e.adapter(family)
+		if err != nil {
+			return err
+		}
+		if err := ad.CancelSubscription(ctx, adapters.ProcessorSubscription{Family: family, ProcessorSubscriptionID: processorSub}, true); err != nil {
+			return err
+		}
+	}
 	return e.Store.InTx(ctx, func(tx store.Tx) error {
 		sub, err := tx.GetSubscriptionForUpdate(ref)
 		if err != nil {
@@ -971,6 +1109,29 @@ func (e *Engine) ReplayLatest(ctx context.Context, ref, reason, actor string) er
 // ExpireNow applies an immediate expired transition for scheduler or mock paths.
 func (e *Engine) ExpireNow(ctx context.Context, ref string) error {
 	now := e.now()
+	var family, processorSub string
+	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
+		sub, err := tx.GetSubscription(ref)
+		if err != nil {
+			return err
+		}
+		family = sub.ProcessorFamily
+		if sub.ProcessorSubscriptionID != nil {
+			processorSub = *sub.ProcessorSubscriptionID
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if family == protocol.ProcessorStripe && processorSub != "" {
+		ad, err := e.adapter(family)
+		if err != nil {
+			return err
+		}
+		if err := ad.CancelSubscription(ctx, adapters.ProcessorSubscription{Family: family, ProcessorSubscriptionID: processorSub}, false); err != nil {
+			return err
+		}
+	}
 	return e.Store.InTx(ctx, func(tx store.Tx) error {
 		sub, err := tx.GetSubscriptionForUpdate(ref)
 		if err != nil {
@@ -985,6 +1146,24 @@ func (e *Engine) ExpireNow(ctx context.Context, ref string) error {
 		}
 		return e.commitChange(tx, sub, dec.Next, dec.EventType)
 	})
+}
+
+// checkoutCompletionAllowed reports whether a provider completion may still activate a checkout.
+func checkoutCompletionAllowed(co store.Checkout, effective, now time.Time) bool {
+	if co.Status == protocol.CheckoutCanceled {
+		return false
+	}
+	if co.Status == protocol.CheckoutCompleted {
+		return false
+	}
+	when := effective
+	if when.IsZero() {
+		when = now
+	}
+	if co.Status == protocol.CheckoutExpired || !co.ExpiresAt.After(now) {
+		return !when.After(co.ExpiresAt)
+	}
+	return co.Status == protocol.CheckoutPending || co.Status == protocol.CheckoutCreating
 }
 
 // BlockAutomaticCharging sets the charging block while leaving consumer state past_due.

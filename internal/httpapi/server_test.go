@@ -3,6 +3,7 @@ package httpapi_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,5 +59,12 @@ func TestHealthAndStart(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/mock/activate", nil))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("production mux must not expose mock routes: %d", w.Code)
+	}
+
+	w = httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/webhooks/stripe", strings.NewReader(strings.Repeat("a", (256<<10)+8)))
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized webhook %d", w.Code)
 	}
 }

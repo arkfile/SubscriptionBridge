@@ -169,6 +169,10 @@ func (s *Server) portalCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.FormValue("mode") == "immediate" {
+		if s.Engine == nil || !s.Engine.Config.ImmediateCancelEnabled {
+			writeClientError(w, http.StatusForbidden)
+			return
+		}
 		if err := s.Engine.ExpireNow(r.Context(), claims.SubscriptionRef); err != nil {
 			writeClientError(w, http.StatusBadRequest)
 			return
@@ -213,7 +217,7 @@ func (s *Server) stripeWebhook(w http.ResponseWriter, r *http.Request) {
 func (s *Server) adyenWebhook(w http.ResponseWriter, r *http.Request) {
 	body, err := readBody(r, maxWebhookBody)
 	if err != nil {
-		writeClientError(w, http.StatusBadRequest)
+		writeBodyError(w, err)
 		return
 	}
 	if err := s.Engine.IngestAndProcess(r.Context(), protocol.ProcessorAdyen, r.Header, body); err != nil {
@@ -232,7 +236,7 @@ func (s *Server) adyenWebhook(w http.ResponseWriter, r *http.Request) {
 func (s *Server) webhook(w http.ResponseWriter, r *http.Request, family string) {
 	body, err := readBody(r, maxWebhookBody)
 	if err != nil {
-		writeClientError(w, http.StatusBadRequest)
+		writeBodyError(w, err)
 		return
 	}
 	if err := s.Engine.IngestAndProcess(r.Context(), family, r.Header, body); err != nil {
@@ -300,10 +304,26 @@ func (s *Server) mockReplay(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// readBody reads a bounded request body.
+// readBody reads a bounded request body and rejects oversized payloads.
 func readBody(r *http.Request, max int64) ([]byte, error) {
 	defer r.Body.Close()
-	return io.ReadAll(io.LimitReader(r.Body, max+1))
+	body, err := io.ReadAll(io.LimitReader(r.Body, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > max {
+		return nil, protocol.ErrBodyTooLarge
+	}
+	return body, nil
+}
+
+// writeBodyError maps oversized webhook bodies to HTTP 413.
+func writeBodyError(w http.ResponseWriter, err error) {
+	if errors.Is(err, protocol.ErrBodyTooLarge) {
+		writeClientError(w, http.StatusRequestEntityTooLarge)
+		return
+	}
+	writeClientError(w, http.StatusBadRequest)
 }
 
 // writeClientError writes a concise status-text error with no internal details.

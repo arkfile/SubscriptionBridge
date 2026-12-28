@@ -90,10 +90,19 @@ func TestAdyenPortalDropinChrome(t *testing.T) {
 		t.Fatalf("portal %d", w.Code)
 	}
 	body := w.Body.String()
-	for _, needle := range []string{`id="dropin"`, `class="btn-secondary"`, `class="danger-button"`, `Update payment method`, `adyen.js`, `test_client_key`, `CS_fake`, `session_fake`} {
+	for _, needle := range []string{`id="dropin"`, `class="btn-secondary"`, `Update payment method`, `adyen.js`, `test_client_key`, `CS_fake`, `session_fake`} {
 		if !strings.Contains(body, needle) {
 			t.Fatalf("missing %q", needle)
 		}
+	}
+	if strings.Contains(body, `class="danger-button"`) {
+		t.Fatal("immediate cancel must stay hidden unless operator policy enables it")
+	}
+	if w.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatal("portal must set Referrer-Policy")
+	}
+	if w.Header().Get("Content-Security-Policy") == "" {
+		t.Fatal("portal must set CSP")
 	}
 	if strings.Contains(body, ref) {
 		t.Fatal("subscription_ref must not appear in portal HTML")

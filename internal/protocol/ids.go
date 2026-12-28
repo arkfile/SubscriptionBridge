@@ -93,6 +93,18 @@ func PutUint64(n uint64) []byte {
 	return b[:]
 }
 
+// BoundAdyenIdempotencyKey returns a stable Adyen Idempotency-Key of at most 64 characters.
+func BoundAdyenIdempotencyKey(logical string) string {
+	if logical == "" {
+		return ""
+	}
+	if len(logical) <= AdyenMaxIdempotencyKeyLen {
+		return logical
+	}
+	sum := sha256.Sum256([]byte(logical))
+	return hex.EncodeToString(sum[:])
+}
+
 // ActionKey derives the stable scheduled-action key from subscription, type, and target time.
 func ActionKey(subscriptionRef, actionType string, target time.Time) string {
 	target = TruncateUTC(target)

@@ -13,11 +13,19 @@
 		key_type p384
 	}
 
+	log {
+		output discard
+	}
+
 	header {
 		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
 	}
 
-	reverse_proxy 127.0.0.1:8787
+	reverse_proxy 127.0.0.1:8787 {
+		header_up -X-Forwarded-For
+		header_up -X-Real-IP
+		header_up -Forwarded
+	}
 
 	encode gzip
 }

@@ -257,3 +257,67 @@ func TestPostgresSkipLockedClaimsOnce(t *testing.T) {
 	}
 	hold.Done()
 }
+
+// TestPostgresClaimProcessorEventFailsClosed rejects a second worker while the lease is live.
+func TestPostgresClaimProcessorEventFailsClosed(t *testing.T) {
+	_, db := openTestPostgres(t)
+	ctx := context.Background()
+	now := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
+	actionA := mustUUID(t)
+	actionB := mustUUID(t)
+	err := db.InTx(ctx, func(tx store.Tx) error {
+		_, err := tx.InsertProcessorEvent(store.ProcessorEvent{
+			ProcessorFamily:    protocol.ProcessorStripe,
+			ProcessorEventID:   "evt_lease_a",
+			ProcessingActionID: actionA,
+			ProviderEventType:  "customer.subscription.updated",
+			PayloadHash:        make([]byte, 32),
+			NormalizedFields:   map[string]any{"processor_subscription_id": "sub_lease", "provider_occurred_at": "2026-01-15T00:00:00Z", "authoritative_refresh_required": true},
+			ProcessingState:    "pending",
+		})
+		if err != nil {
+			return err
+		}
+		_, err = tx.InsertProcessorEvent(store.ProcessorEvent{
+			ProcessorFamily:    protocol.ProcessorStripe,
+			ProcessorEventID:   "evt_lease_b",
+			ProcessingActionID: actionB,
+			ProviderEventType:  "customer.subscription.updated",
+			PayloadHash:        make([]byte, 32),
+			NormalizedFields:   map[string]any{"processor_subscription_id": "sub_lease", "provider_occurred_at": "2026-01-15T00:00:00Z", "authoritative_refresh_required": true},
+			ProcessingState:    "pending",
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InTx(ctx, func(tx store.Tx) error {
+		_, _, err := tx.ClaimProcessorEvent(protocol.ProcessorStripe, "evt_lease_a", "sub_lease", now, time.Minute)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = db.InTx(ctx, func(tx store.Tx) error {
+		_, _, err := tx.ClaimProcessorEvent(protocol.ProcessorStripe, "evt_lease_b", "sub_lease", now, time.Minute)
+		return err
+	})
+	if !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("second claim %v", err)
+	}
+	var token *string
+	_ = db.InTx(ctx, func(tx store.Tx) error {
+		ev, err := tx.GetProcessorEvent(protocol.ProcessorStripe, "evt_lease_b")
+		if err != nil {
+			return err
+		}
+		token = ev.ClaimToken
+		if ev.ProcessingState != "pending" {
+			t.Fatalf("loser state %s", ev.ProcessingState)
+		}
+		return nil
+	})
+	if token != nil {
+		t.Fatal("losing worker must not rewrite the event claim token")
+	}
+}

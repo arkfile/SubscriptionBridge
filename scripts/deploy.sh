@@ -696,9 +696,9 @@ write_bridge_env_if_missing() {
     adyen_hmac=$(prompt_secret "ADYEN_HMAC_KEY (blank to skip): " true)
     adyen_client=$(prompt_secret "ADYEN_CLIENT_KEY (blank to skip): " true)
     adyen_enc=$(prompt_secret "ADYEN_DATA_ENCRYPTION_KEY (blank to skip): " true)
-    adyen_env=$(prompt_optional "ADYEN_ENVIRONMENT [test]: ")
-    if [ -z "$adyen_env" ]; then
-        adyen_env=test
+    adyen_env=$(prompt_optional "ADYEN_ENVIRONMENT (test or live): ")
+    if [ "$adyen_env" != test ] && [ "$adyen_env" != live ]; then
+        die "ADYEN_ENVIRONMENT must be set explicitly to test or live"
     fi
     adyen_prefix=""
     if [ "$adyen_env" = live ]; then

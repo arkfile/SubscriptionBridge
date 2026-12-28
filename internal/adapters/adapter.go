@@ -79,6 +79,7 @@ type SubscriptionState struct {
 	CancelAtPeriodEnd   bool
 	ProcessorCustomerID string
 	ProcessorSubID      string
+	CheckoutID          string
 	ImmediateCancel     bool
 	Deleted             bool
 }

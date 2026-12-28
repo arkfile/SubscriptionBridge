@@ -38,6 +38,7 @@ type Config struct {
 	PlansPath               string
 	Catalog                 Catalog
 	DevMode                 bool
+	ImmediateCancelEnabled  bool
 }
 
 type Catalog struct {
@@ -89,6 +90,7 @@ func Load() (Config, error) {
 		SchedulerEnabled:       getenv("BRIDGE_SCHEDULER_ENABLED", "true") != "false",
 		QuarantineEnabled:      getenv("BRIDGE_PROVIDER_PAYLOAD_QUARANTINE_ENABLED", "false") == "true",
 		PlansPath:              getenv("BRIDGE_PLANS_PATH", "config/plans.yaml"),
+		ImmediateCancelEnabled: getenv("BRIDGE_IMMEDIATE_CANCEL_ENABLED", "false") == "true",
 	}
 	var err error
 	cfg.RenewalRetryDelays, err = parseDurations(getenv("BRIDGE_RENEWAL_RETRY_DELAYS", "24h,72h,120h"))
@@ -193,9 +195,15 @@ func (c Config) ValidatePlans() error {
 		if plan.AmountMinor <= 0 || plan.Currency == "" || plan.Interval == "" {
 			return fmt.Errorf("plan %q: amount, currency, and interval are required", id)
 		}
+		if plan.Interval != "month" {
+			return fmt.Errorf("plan %q: v1 supports interval month only", id)
+		}
 		if proc == protocol.ProcessorStripe {
 			if plan.Stripe.PriceID == "" {
 				return fmt.Errorf("plan %q: stripe.price_id is required", id)
+			}
+			if strings.Contains(plan.Stripe.PriceID, "replace_me") {
+				return fmt.Errorf("plan %q: stripe.price_id is a placeholder", id)
 			}
 			selected[protocol.ProcessorStripe] = true
 		}

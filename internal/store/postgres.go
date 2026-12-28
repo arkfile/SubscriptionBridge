@@ -326,9 +326,14 @@ func (t *pgTx) InsertProcessorEvent(e ProcessorEvent) (bool, error) {
 
 // GetProcessorEvent loads a stored provider event.
 func (t *pgTx) GetProcessorEvent(family, id string) (ProcessorEvent, error) {
+	return t.scanProcessorEvent(`SELECT processor_family, processor_event_id, processing_action_id::text, provider_event_type, payload_hash, normalized_fields, sensitive_ciphertext, sensitive_nonce, sensitive_key_version, processing_state, subscription_ref, received_at, processed_at, claim_token::text, fencing_token, lease_until, last_error_class FROM sb_processor_events WHERE processor_family=$1 AND processor_event_id=$2`, family, id)
+}
+
+// scanProcessorEvent scans one provider-event row.
+func (t *pgTx) scanProcessorEvent(q string, args ...any) (ProcessorEvent, error) {
 	var e ProcessorEvent
 	var fields []byte
-	err := t.tx.QueryRow(t.ctx, `SELECT processor_family, processor_event_id, processing_action_id::text, provider_event_type, payload_hash, normalized_fields, sensitive_ciphertext, sensitive_nonce, sensitive_key_version, processing_state, subscription_ref, received_at, processed_at, claim_token::text, fencing_token, lease_until, last_error_class FROM sb_processor_events WHERE processor_family=$1 AND processor_event_id=$2`, family, id).Scan(
+	err := t.tx.QueryRow(t.ctx, q, args...).Scan(
 		&e.ProcessorFamily, &e.ProcessorEventID, &e.ProcessingActionID, &e.ProviderEventType, &e.PayloadHash, &fields,
 		&e.SensitiveCiphertext, &e.SensitiveNonce, &e.SensitiveKeyVersion, &e.ProcessingState, &e.SubscriptionRef,
 		&e.ReceivedAt, &e.ProcessedAt, &e.ClaimToken, &e.FencingToken, &e.LeaseUntil, &e.LastErrorClass)
@@ -341,12 +346,15 @@ func (t *pgTx) GetProcessorEvent(family, id string) (ProcessorEvent, error) {
 
 // ClaimProcessorEvent takes or reclaims a processing lease and increments the fence.
 func (t *pgTx) ClaimProcessorEvent(family, id, processingKey string, now time.Time, lease time.Duration) (ProcessorEvent, ProcessingLease, error) {
-	e, err := t.GetProcessorEvent(family, id)
+	e, err := t.scanProcessorEvent(`SELECT processor_family, processor_event_id, processing_action_id::text, provider_event_type, payload_hash, normalized_fields, sensitive_ciphertext, sensitive_nonce, sensitive_key_version, processing_state, subscription_ref, received_at, processed_at, claim_token::text, fencing_token, lease_until, last_error_class FROM sb_processor_events WHERE processor_family=$1 AND processor_event_id=$2 FOR UPDATE`, family, id)
 	if err != nil {
 		return ProcessorEvent{}, ProcessingLease{}, err
 	}
+	if e.ProcessingState == "processed" || e.ProcessingState == "quarantined" || e.ProcessingState == "manual_review" {
+		return ProcessorEvent{}, ProcessingLease{}, ErrConflict
+	}
 	until := now.Add(lease)
-	_, err = t.tx.Exec(t.ctx, `INSERT INTO sb_processing_leases (processing_key, status, active_action_id, claim_token, fencing_token, lease_until, updated_at)
+	tag, err := t.tx.Exec(t.ctx, `INSERT INTO sb_processing_leases (processing_key, status, active_action_id, claim_token, fencing_token, lease_until, updated_at)
 		VALUES ($1,'running',$2::uuid,gen_random_uuid(),1,$3,NOW())
 		ON CONFLICT (processing_key) DO UPDATE SET status='running', active_action_id=$2::uuid, claim_token=gen_random_uuid(), fencing_token=sb_processing_leases.fencing_token+1, lease_until=$3, updated_at=NOW()
 		WHERE sb_processing_leases.status='idle' OR sb_processing_leases.lease_until < $4`,
@@ -354,17 +362,64 @@ func (t *pgTx) ClaimProcessorEvent(family, id, processingKey string, now time.Ti
 	if err != nil {
 		return ProcessorEvent{}, ProcessingLease{}, err
 	}
-	var leaseRow ProcessingLease
-	if err := t.tx.QueryRow(t.ctx, `SELECT processing_key, status, active_action_id::text, claim_token::text, fencing_token, lease_until FROM sb_processing_leases WHERE processing_key=$1`, processingKey).Scan(
-		&leaseRow.ProcessingKey, &leaseRow.Status, &leaseRow.ActiveActionID, &leaseRow.ClaimToken, &leaseRow.FencingToken, &leaseRow.LeaseUntil); err != nil {
-		return ProcessorEvent{}, ProcessingLease{}, err
+	if tag.RowsAffected() == 0 {
+		return ProcessorEvent{}, ProcessingLease{}, ErrConflict
 	}
-	_, err = t.tx.Exec(t.ctx, `UPDATE sb_processor_events SET processing_state='running', claim_token=$3::uuid, fencing_token=$4, lease_until=$5 WHERE processor_family=$1 AND processor_event_id=$2`, family, id, *leaseRow.ClaimToken, leaseRow.FencingToken, until)
+	leaseRow, err := t.GetProcessingLease(processingKey)
 	if err != nil {
 		return ProcessorEvent{}, ProcessingLease{}, err
 	}
+	if leaseRow.ClaimToken == nil {
+		return ProcessorEvent{}, ProcessingLease{}, ErrConflict
+	}
+	tag, err = t.tx.Exec(t.ctx, `UPDATE sb_processor_events SET processing_state='running', claim_token=$3::uuid, fencing_token=$4, lease_until=$5 WHERE processor_family=$1 AND processor_event_id=$2 AND processing_state IN ('pending','running')`, family, id, *leaseRow.ClaimToken, leaseRow.FencingToken, until)
+	if err != nil {
+		return ProcessorEvent{}, ProcessingLease{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return ProcessorEvent{}, ProcessingLease{}, ErrConflict
+	}
 	e, err = t.GetProcessorEvent(family, id)
 	return e, leaseRow, err
+}
+
+// GetProcessingLease loads a processing lease by key.
+func (t *pgTx) GetProcessingLease(key string) (ProcessingLease, error) {
+	var leaseRow ProcessingLease
+	err := t.tx.QueryRow(t.ctx, `SELECT processing_key, status, active_action_id::text, claim_token::text, fencing_token, lease_until FROM sb_processing_leases WHERE processing_key=$1`, key).Scan(
+		&leaseRow.ProcessingKey, &leaseRow.Status, &leaseRow.ActiveActionID, &leaseRow.ClaimToken, &leaseRow.FencingToken, &leaseRow.LeaseUntil)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ProcessingLease{}, ErrNotFound
+	}
+	return leaseRow, err
+}
+
+// ListDueProcessorEvents returns unfinished provider events whose lease is idle or expired.
+func (t *pgTx) ListDueProcessorEvents(now time.Time, limit int) ([]ProcessorEvent, error) {
+	if limit <= 0 {
+		limit = 32
+	}
+	rows, err := t.tx.Query(t.ctx, `SELECT processor_family, processor_event_id, processing_action_id::text, provider_event_type, payload_hash, normalized_fields, sensitive_ciphertext, sensitive_nonce, sensitive_key_version, processing_state, subscription_ref, received_at, processed_at, claim_token::text, fencing_token, lease_until, last_error_class
+		FROM sb_processor_events
+		WHERE processing_state='pending' OR (processing_state='running' AND (lease_until IS NULL OR lease_until < $1))
+		ORDER BY received_at LIMIT $2`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProcessorEvent
+	for rows.Next() {
+		var e ProcessorEvent
+		var fields []byte
+		if err := rows.Scan(&e.ProcessorFamily, &e.ProcessorEventID, &e.ProcessingActionID, &e.ProviderEventType, &e.PayloadHash, &fields,
+			&e.SensitiveCiphertext, &e.SensitiveNonce, &e.SensitiveKeyVersion, &e.ProcessingState, &e.SubscriptionRef,
+			&e.ReceivedAt, &e.ProcessedAt, &e.ClaimToken, &e.FencingToken, &e.LeaseUntil, &e.LastErrorClass); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(fields, &e.NormalizedFields)
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // FinishProcessorEvent commits processing outcome if this worker still owns the lease.

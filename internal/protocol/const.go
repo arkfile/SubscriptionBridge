@@ -29,6 +29,14 @@ const (
 	ReplayWindow    = 300 * time.Second
 	SignatureHexLen = 64
 
+	// CheckoutSessionTTL is the bounded provider-session lifetime after a live session is created.
+	// Stripe requires expires_at to be 30 minutes to 24 hours after session creation.
+	CheckoutSessionTTL        = time.Hour
+	MinCheckoutSessionTTL     = 30 * time.Minute
+	MaxCheckoutSessionTTL     = 24 * time.Hour
+	MaxProviderResponseBytes  = 1 << 20
+	AdyenMaxIdempotencyKeyLen = 64
+
 	HMACHeaderName   = "Subscription-Bridge-Signature"
 	ReconcileScheme  = "Subscription-Bridge-HMAC"
 	ProcessorStripe  = "stripe"

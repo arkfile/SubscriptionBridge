@@ -9,6 +9,7 @@ The bridge and its processors must never receive consumer usernames or other con
 Subscription Bridge is a greenfield project under active implementation. There are no production deployments and no backward-compatibility requirements unless explicitly documented.
 The normative implementation contract is `SPEC.md`. Where this README and `SPEC.md` differ, `SPEC.md` takes precedence.
 Arkfile's consumer implementation supports current protocol v1 and passes the canonical cross-repository fixture tests.
+Local adapter fixture tests are in this repository. Live Stripe and Adyen test-platform cycles in `docs/runbooks/live-processor-checklist.md` are still required before production checkout.
 
 ## Core Responsibilities
 
@@ -88,7 +89,7 @@ Stripe owns the subscription schedule. The adapter uses Stripe Checkout in subsc
 
 Subscription Bridge owns the recurring schedule. The adapter uses Adyen Checkout for initial payment and tokenization, stores the resulting payment-method reference in encrypted form, and performs recurring charges through Adyen using stable idempotency keys.
 
-The Adyen implementation includes renewal scheduling, leasing, retry and dunning policy, Drop-in payment-method replacement on the bridge-hosted portal, and cancellation.
+The Adyen implementation includes Hosted Checkout for the first card payment, renewal scheduling, leasing, retry and dunning policy, Drop-in payment-method replacement on the bridge-hosted portal, and cancellation.
 
 Both adapters must pass the same provider conformance suite.
 

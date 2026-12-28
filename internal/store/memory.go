@@ -468,9 +468,10 @@ func (t *memTx) ClaimProcessorEvent(family, id, processingKey string, now time.T
 	}
 	leaseRow, ok := t.m.leases[processingKey]
 	if ok && leaseRow.Status == "running" && leaseRow.LeaseUntil != nil && leaseRow.LeaseUntil.After(now) {
-		if leaseRow.ActiveActionID == nil || *leaseRow.ActiveActionID != e.ProcessingActionID {
-			return ProcessorEvent{}, ProcessingLease{}, ErrConflict
-		}
+		return ProcessorEvent{}, ProcessingLease{}, ErrConflict
+	}
+	if e.ProcessingState == "running" && e.LeaseUntil != nil && e.LeaseUntil.After(now) {
+		return ProcessorEvent{}, ProcessingLease{}, ErrConflict
 	}
 	token, err := newToken()
 	if err != nil {
@@ -510,6 +511,31 @@ func (t *memTx) FinishProcessorEvent(family, id, claimToken string, fence int64,
 	}
 	t.m.procEvents[procKey(family, id)] = e
 	return nil
+}
+
+// GetProcessingLease loads a processing lease by key.
+func (t *memTx) GetProcessingLease(key string) (ProcessingLease, error) {
+	lease, ok := t.m.leases[key]
+	if !ok {
+		return ProcessingLease{}, ErrNotFound
+	}
+	return lease, nil
+}
+
+// ListDueProcessorEvents returns unfinished provider events whose lease is idle or expired.
+func (t *memTx) ListDueProcessorEvents(now time.Time, limit int) ([]ProcessorEvent, error) {
+	var out []ProcessorEvent
+	for _, e := range t.m.procEvents {
+		due := e.ProcessingState == "pending" || (e.ProcessingState == "running" && (e.LeaseUntil == nil || !e.LeaseUntil.After(now)))
+		if due {
+			out = append(out, e)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ReceivedAt.Before(out[j].ReceivedAt) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // ReleaseProcessorLease drops a lease when this worker still owns it.

@@ -28,7 +28,7 @@ The hosted `/v1/portal` Drop-in session reuses the existing shopper. A successfu
 
 ## Immediate cancel
 
-Immediate cancel on the Adyen portal expires the subscription now. Period-end cancel remains effective through `current_period_end`. Paid cancels are portal or processor dashboard actions, not the consumer admin CLI.
+Immediate cancel on the Adyen portal expires the subscription now, and only when `BRIDGE_IMMEDIATE_CANCEL_ENABLED=true`. Period-end cancel remains effective through `current_period_end`. Paid cancels are portal or processor dashboard actions, not the consumer admin CLI.
 
 ## Backup and restore
 

@@ -59,11 +59,30 @@ func runConformance(t *testing.T, family string) {
 	if _, err := eng.StartCheckout(ctx, fx.StartToken.Token); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.ActivateCheckout(ctx, "subchk_7f3a9c2e"); err != nil {
-		t.Fatal(err)
-	}
-	if err := eng.ActivateCheckout(ctx, "subchk_7f3a9c2e"); err != nil {
-		t.Fatal(err)
+	if family == protocol.ProcessorStripe {
+		ad.SetSub("sub_conf_1", adapters.SubscriptionState{
+			Status:              protocol.StatusActive,
+			CurrentPeriodStart:  clock,
+			CurrentPeriodEnd:    protocol.AddCalendarMonths(clock, 1),
+			ProcessorSubID:      "sub_conf_1",
+			ProcessorCustomerID: "cus_conf_1",
+			CheckoutID:          "subchk_7f3a9c2e",
+		})
+		body := []byte(`{"kind":"stripe.checkout_changed","event_id":"evt_conf_activate","checkout_id":"subchk_7f3a9c2e","processor_subscription_id":"sub_conf_1","processor_customer_id":"cus_conf_1","success":true}`)
+		if err := eng.IngestAndProcess(ctx, family, nil, body); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.IngestAndProcess(ctx, family, nil, body); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		body := []byte(`{"kind":"adyen.initial_authorisation","event_id":"psp_conf_1:AUTHORISATION:true:","checkout_id":"subchk_7f3a9c2e","processor_payment_id":"psp_conf_1","success":true,"token":"tok_conf_1"}`)
+		if err := eng.IngestAndProcess(ctx, family, nil, body); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.IngestAndProcess(ctx, family, nil, body); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ref := ""
 	_ = mem.InTx(ctx, func(tx store.Tx) error {
@@ -113,6 +132,7 @@ func runStripeLifecycle(t *testing.T, eng *engine.Engine, ad *fake.Adapter, ref 
 		CurrentPeriodStart: periodStart,
 		CurrentPeriodEnd:   periodEnd,
 		ProcessorSubID:     "sub_conf_1",
+		CheckoutID:         "subchk_7f3a9c2e",
 	})
 	body := []byte(`{"kind":"stripe.subscription_changed","event_id":"evt_conf_renew","checkout_id":"subchk_7f3a9c2e","processor_subscription_id":"sub_conf_1","success":true}`)
 	if err := eng.IngestAndProcess(ctx, protocol.ProcessorStripe, nil, body); err != nil {
@@ -130,6 +150,7 @@ func runStripeLifecycle(t *testing.T, eng *engine.Engine, ad *fake.Adapter, ref 
 		CurrentPeriodStart: periodStart,
 		CurrentPeriodEnd:   periodEnd,
 		ProcessorSubID:     "sub_conf_1",
+		CheckoutID:         "subchk_7f3a9c2e",
 	})
 	if err := eng.IngestAndProcess(ctx, protocol.ProcessorStripe, nil, []byte(`{"kind":"stripe.subscription_changed","event_id":"evt_conf_due","checkout_id":"subchk_7f3a9c2e","processor_subscription_id":"sub_conf_1","success":true}`)); err != nil {
 		t.Fatal(err)
@@ -143,6 +164,7 @@ func runStripeLifecycle(t *testing.T, eng *engine.Engine, ad *fake.Adapter, ref 
 		CurrentPeriodStart: periodStart,
 		CurrentPeriodEnd:   periodEnd,
 		ProcessorSubID:     "sub_conf_1",
+		CheckoutID:         "subchk_7f3a9c2e",
 	})
 	if err := eng.IngestAndProcess(ctx, protocol.ProcessorStripe, nil, []byte(`{"kind":"stripe.subscription_changed","event_id":"evt_conf_ok","checkout_id":"subchk_7f3a9c2e","processor_subscription_id":"sub_conf_1","success":true}`)); err != nil {
 		t.Fatal(err)

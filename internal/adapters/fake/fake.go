@@ -19,6 +19,7 @@ type Adapter struct {
 	Sessions          map[string]string
 	Subs              map[string]adapters.SubscriptionState
 	FailNext          error
+	FailGet           error
 	Uncertain         bool
 	LastCharge        adapters.RenewalRequest
 	LastPaymentUpdate adapters.PaymentUpdateRequest
@@ -55,10 +56,14 @@ func (a *Adapter) CreateCheckout(_ context.Context, request adapters.CheckoutReq
 	}
 	url := "https://processor.example/checkout/" + request.CheckoutID
 	a.Sessions[request.IdempotencyKey] = url
+	expires := request.ExpiresAt
+	if expires.IsZero() {
+		expires = time.Now().UTC().Add(protocol.CheckoutSessionTTL)
+	}
 	return adapters.CheckoutResult{
 		RedirectURL:         url,
 		ProcessorCheckoutID: request.CheckoutID,
-		ExpiresAt:           request.ExpiresAt,
+		ExpiresAt:           expires,
 	}, nil
 }
 
@@ -108,35 +113,53 @@ func (a *Adapter) ParseWebhook(_ context.Context, _ http.Header, body []byte) ([
 		return nil, err
 	}
 	sum := sha256.Sum256(body)
-	fields := map[string]any{
-		"provider_occurred_at": time.Now().UTC().Format(time.RFC3339),
-	}
-	if payload.CheckoutID != "" {
-		fields["checkout_id"] = payload.CheckoutID
-	}
-	if payload.SubID != "" {
-		fields["processor_subscription_id"] = payload.SubID
-		fields["authoritative_refresh_required"] = true
-	}
-	if payload.CustomerID != "" {
-		fields["processor_customer_id"] = payload.CustomerID
-	}
-	if payload.AttemptRef != "" {
-		fields["attempt_reference"] = payload.AttemptRef
-	}
-	if payload.PaymentID != "" {
-		fields["processor_payment_id"] = payload.PaymentID
-	}
-	if payload.Status != "" {
-		fields["provider_status"] = payload.Status
-	}
-	fields["success"] = payload.Success
+	occurred := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
 	kind := payload.Kind
 	if kind == "" {
 		if a.FamilyName == protocol.ProcessorStripe {
 			kind = adapters.KindStripeCheckoutChanged
 		} else {
 			kind = adapters.KindAdyenInitialAuthorisation
+		}
+	}
+	fields := map[string]any{"provider_occurred_at": occurred}
+	switch kind {
+	case adapters.KindStripeCheckoutChanged:
+		fields["checkout_id"] = payload.CheckoutID
+		fields["processor_customer_id"] = payload.CustomerID
+		if fields["processor_customer_id"] == "" {
+			fields["processor_customer_id"] = "cus_fake"
+		}
+		fields["processor_subscription_id"] = payload.SubID
+		if fields["processor_subscription_id"] == "" {
+			fields["processor_subscription_id"] = "sub_fake"
+		}
+		fields["authoritative_refresh_required"] = true
+	case adapters.KindStripeSubscriptionChanged:
+		fields["processor_subscription_id"] = payload.SubID
+		fields["authoritative_refresh_required"] = true
+	case adapters.KindAdyenInitialAuthorisation:
+		fields["checkout_id"] = payload.CheckoutID
+		fields["processor_payment_id"] = payload.PaymentID
+		fields["provider_status"] = payload.Status
+		if fields["provider_status"] == "" {
+			fields["provider_status"] = "AUTHORISATION"
+		}
+		fields["success"] = payload.Success
+	case adapters.KindAdyenRenewalAuthorisation:
+		fields["attempt_reference"] = payload.AttemptRef
+		fields["processor_payment_id"] = payload.PaymentID
+		fields["provider_status"] = "AUTHORISATION"
+		fields["success"] = payload.Success
+	default:
+		fields["processor_payment_id"] = payload.PaymentID
+		fields["provider_status"] = payload.Status
+		fields["success"] = payload.Success
+		if payload.CheckoutID != "" {
+			fields["checkout_id"] = payload.CheckoutID
+		}
+		if payload.AttemptRef != "" {
+			fields["attempt_reference"] = payload.AttemptRef
 		}
 	}
 	return []adapters.NormalizedEvent{{
@@ -155,6 +178,11 @@ func (a *Adapter) ParseWebhook(_ context.Context, _ http.Header, body []byte) ([
 func (a *Adapter) GetSubscription(_ context.Context, subscription adapters.ProcessorSubscription) (*adapters.SubscriptionState, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.FailGet != nil {
+		err := a.FailGet
+		a.FailGet = nil
+		return nil, err
+	}
 	if s, ok := a.Subs[subscription.ProcessorSubscriptionID]; ok {
 		return &s, nil
 	}
