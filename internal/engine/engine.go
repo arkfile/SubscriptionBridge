@@ -634,7 +634,7 @@ func (e *Engine) applyStripe(tx store.Tx, ev adapters.NormalizedEvent, state *ad
 			return nil, nil
 		}
 		if !checkoutCompletionAllowed(co, state.CurrentPeriodStart, now) {
-			return nil, nil
+			return nil, errManualReview
 		}
 		ref, err := protocol.NewSubscriptionRef()
 		if err != nil {
@@ -697,8 +697,9 @@ func (e *Engine) applyAdyenInitial(tx store.Tx, ev adapters.NormalizedEvent, now
 	if co.Status == protocol.CheckoutCompleted && co.SubscriptionRef != nil {
 		return e.replaceStoredPaymentMethod(tx, *co.SubscriptionRef, ev, now)
 	}
-	if !checkoutCompletionAllowed(co, now, now) {
-		return nil, nil
+	effective := providerOccurredAt(ev)
+	if !checkoutCompletionAllowed(co, effective, now) {
+		return nil, errManualReview
 	}
 	ref, err := protocol.NewSubscriptionRef()
 	if err != nil {
@@ -1156,14 +1157,23 @@ func checkoutCompletionAllowed(co store.Checkout, effective, now time.Time) bool
 	if co.Status == protocol.CheckoutCompleted {
 		return false
 	}
-	when := effective
-	if when.IsZero() {
-		when = now
-	}
 	if co.Status == protocol.CheckoutExpired || !co.ExpiresAt.After(now) {
-		return !when.After(co.ExpiresAt)
+		if effective.IsZero() {
+			return false
+		}
+		return !effective.After(co.ExpiresAt)
 	}
 	return co.Status == protocol.CheckoutPending || co.Status == protocol.CheckoutCreating
+}
+
+// providerOccurredAt reads the provider-asserted event time used for checkout-expiry races.
+func providerOccurredAt(ev adapters.NormalizedEvent) time.Time {
+	raw, _ := ev.Fields["provider_occurred_at"].(string)
+	parsed, err := protocol.ParseUTC(raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed
 }
 
 // BlockAutomaticCharging sets the charging block while leaving consumer state past_due.

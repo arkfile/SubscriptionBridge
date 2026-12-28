@@ -18,6 +18,10 @@ Do not log pairing roots, derived keys, payment-method references, shopper refer
 4. `bridge-cli resolve-attempt <attempt_id> --outcome authorized|refused|expired --reason "..."` after external evidence.
 5. Automatic charging stays blocked until an audited authorized resolution or payment-method replacement.
 
+## Charged checkout not activated
+
+A successful Stripe or Adyen payment that was not effective before checkout `expires_at` leaves the provider event in `manual_review`. The shopper may already have been charged. Inspect the checkout and processor payment, then activate or refund through an audited operator path. Do not treat the event as successfully processed.
+
 ## Unknown Stripe price
 
 The processor event is `quarantined`. Add a new `plan_id` in `plans.yaml` if amount or currency changed. Do not map the unknown price onto an existing plan.

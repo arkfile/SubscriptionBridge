@@ -29,9 +29,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # Pinned toolchains. Go matches go.mod / CI. xcaddy and deSEC match the Arkfile VPS pins.
 # Caddy is the current 2.11 security release.
 # github.com/caddy-dns/desec tags start at v1.0.0 (v0.2.x is libdns/desec, not this module).
-GO_VERSION="${GO_VERSION:-1.26.11}"
-GO_SHA256_LINUX_AMD64="9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec"
-GO_SHA256_LINUX_ARM64="6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e"
+GO_VERSION="${GO_VERSION:-1.27.5}"
+GO_SHA256_LINUX_AMD64="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+GO_SHA256_LINUX_ARM64="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
 XCADDY_VERSION="${XCADDY_VERSION:-v0.4.6}"
 CADDY_VERSION="${CADDY_VERSION:-v2.11.9}"
 CADDY_DESEC_MODULE="${CADDY_DESEC_MODULE:-github.com/caddy-dns/desec@v1.1.0}"

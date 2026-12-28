@@ -108,12 +108,16 @@ func (a *Adapter) ParseWebhook(_ context.Context, _ http.Header, body []byte) ([
 		Success    bool   `json:"success"`
 		Status     string `json:"provider_status"`
 		Token      string `json:"token"`
+		OccurredAt string `json:"provider_occurred_at"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, err
 	}
 	sum := sha256.Sum256(body)
 	occurred := time.Now().UTC().Truncate(time.Second).Format(time.RFC3339)
+	if payload.OccurredAt != "" {
+		occurred = payload.OccurredAt
+	}
 	kind := payload.Kind
 	if kind == "" {
 		if a.FamilyName == protocol.ProcessorStripe {
