@@ -114,6 +114,31 @@ func (n *Notifier) retry(ctx context.Context, ev store.OutboundEvent, class stri
 	})
 }
 
+// DeliverBytes signs and posts exact callback bytes once without mutating outbound rows.
+// Used only by the dev/test mock bridge replay endpoint.
+func (n *Notifier) DeliverBytes(ctx context.Context, body []byte) error {
+	header, err := hmac.SignCallback(n.Keys.Callback, n.now(), body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.WebhookURL, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(protocol.HMACHeaderName, header)
+	resp, err := n.client().Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return errors.New(statusClass(resp.StatusCode))
+	}
+	return nil
+}
+
 // Loop repeatedly delivers due outbound callbacks until ctx is cancelled.
 func (n *Notifier) Loop(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {

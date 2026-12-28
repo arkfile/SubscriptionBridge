@@ -30,7 +30,17 @@ import (
 const stripeWebhookSecret = "whsec_conformance"
 const adyenHMACHex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
-// TestConformanceRealStripeAdapter drives the production Stripe adapter through local HTTP fixtures.
+func assertNoConsumerIdentity(t *testing.T, raw string) {
+	t.Helper()
+	lower := strings.ToLower(raw)
+	for _, forbidden := range []string{"username", "client_reference_id", "customer_email", "alice", "bob"} {
+		if strings.Contains(lower, forbidden) {
+			t.Fatalf("outbound provider payload leaked forbidden identity token %q: %s", forbidden, raw)
+		}
+	}
+}
+
+// TestConformanceRealStripeAdapter drives the production Stripe adapter through the full SPEC.md lifecycle.
 func TestConformanceRealStripeAdapter(t *testing.T) {
 	fx := testdata.Load(t)
 	keys, err := hmac.DeriveKeys(fx.PairingRoot.ConfiguredHex)
@@ -40,10 +50,21 @@ func TestConformanceRealStripeAdapter(t *testing.T) {
 	clock := time.Unix(1767225605, 0).UTC()
 	periodStart := clock
 	periodEnd := protocol.AddCalendarMonths(clock, 1)
+	stripeStatus := "active"
+	cancelAtEnd := false
+	cancelCalls := 0
+	deleteCalls := 0
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/checkout/sessions", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Stripe-Version") != stripeadapter.APIVersion {
 			t.Errorf("missing Stripe-Version")
+		}
+		raw, _ := io.ReadAll(r.Body)
+		bodyStr := string(raw)
+		assertNoConsumerIdentity(t, bodyStr)
+		if !strings.Contains(bodyStr, "subchk_7f3a9c2e") {
+			t.Errorf("checkout session missing opaque checkout_id: %s", bodyStr)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id":         "cs_conf_1",
@@ -51,12 +72,32 @@ func TestConformanceRealStripeAdapter(t *testing.T) {
 			"expires_at": clock.Add(protocol.CheckoutSessionTTL).Unix(),
 		})
 	})
-	mux.HandleFunc("/v1/subscriptions/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/billing_portal/sessions", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		assertNoConsumerIdentity(t, string(raw))
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":       "sub_conf_1",
-			"customer": "cus_conf_1",
-			"status":   "active",
-			"metadata": map[string]any{"checkout_id": "subchk_7f3a9c2e"},
+			"url": "https://billing.stripe.com/p/session/test_conf_1",
+		})
+	})
+	mux.HandleFunc("/v1/subscriptions/", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			raw, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(raw), "cancel_at_period_end=true") {
+				cancelAtEnd = true
+				cancelCalls++
+			}
+		case http.MethodDelete:
+			stripeStatus = "canceled"
+			cancelAtEnd = false
+			deleteCalls++
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":                   "sub_conf_1",
+			"customer":             "cus_conf_1",
+			"status":               stripeStatus,
+			"cancel_at_period_end": cancelAtEnd,
+			"metadata":             map[string]any{"checkout_id": "subchk_7f3a9c2e"},
 			"items": map[string]any{"data": []any{map[string]any{
 				"current_period_start": periodStart.Unix(),
 				"current_period_end":   periodEnd.Unix(),
@@ -66,6 +107,7 @@ func TestConformanceRealStripeAdapter(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
+
 	ad := stripeadapter.New("sk_test", stripeWebhookSecret)
 	ad.APIBase = srv.URL
 	ad.Client = srv.Client()
@@ -83,41 +125,105 @@ func TestConformanceRealStripeAdapter(t *testing.T) {
 		Adapters: map[string]adapters.ProcessorAdapter{protocol.ProcessorStripe: ad},
 		Clock:    func() time.Time { return clock },
 	}
-	res, err := eng.StartCheckout(context.Background(), fx.StartToken.Token)
+	ctx := context.Background()
+
+	// 1. Checkout + exact retry idempotency.
+	res, err := eng.StartCheckout(ctx, fx.StartToken.Token)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(res.RedirectURL, "checkout.stripe.com") {
 		t.Fatalf("redirect %s", res.RedirectURL)
 	}
+	resRetry, err := eng.StartCheckout(ctx, fx.StartToken.Token)
+	if err != nil || !resRetry.Resumed || resRetry.RedirectURL != res.RedirectURL {
+		t.Fatalf("checkout retry = (%+v, %v)", resRetry, err)
+	}
+
+	// 2. Activation + duplicate webhook idempotency.
 	body := []byte(`{"id":"evt_stripe_checkout","type":"checkout.session.completed","created":1767225605,"data":{"object":{"id":"cs_conf_1","customer":"cus_conf_1","subscription":"sub_conf_1","metadata":{"checkout_id":"subchk_7f3a9c2e"}}}}`)
 	sig := stripeadapter.SignWebhookForTest(stripeWebhookSecret, body, time.Now().UTC())
-	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorStripe, http.Header{"Stripe-Signature": []string{sig}}, body); err != nil {
+	if err := eng.IngestAndProcess(ctx, protocol.ProcessorStripe, http.Header{"Stripe-Signature": []string{sig}}, body); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorStripe, http.Header{"Stripe-Signature": []string{sig}}, body); err != nil {
+	if err := eng.IngestAndProcess(ctx, protocol.ProcessorStripe, http.Header{"Stripe-Signature": []string{sig}}, body); err != nil {
 		t.Fatal(err)
 	}
 	ref := checkoutRef(t, mem)
-	snap, err := eng.Snapshot(context.Background(), ref)
+	snap, err := eng.Snapshot(ctx, ref)
 	if err != nil || snap.Status != protocol.StatusActive || snap.StateVersion != 1 {
 		t.Fatalf("activate %+v %v", snap, err)
 	}
+
+	// 3. Renewal + duplicate delivery idempotency.
 	periodStart = periodEnd
 	periodEnd = protocol.AddCalendarMonths(periodStart, 1)
 	renew := []byte(`{"id":"evt_stripe_renew","type":"invoice.paid","created":1767225605,"data":{"object":{"id":"in_conf_1","parent":{"type":"subscription_details","subscription_details":{"subscription":"sub_conf_1"}}}}}`)
 	renewSig := stripeadapter.SignWebhookForTest(stripeWebhookSecret, renew, time.Now().UTC())
-	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorStripe, http.Header{"Stripe-Signature": []string{renewSig}}, renew); err != nil {
+	if err := eng.IngestAndProcess(ctx, protocol.ProcessorStripe, http.Header{"Stripe-Signature": []string{renewSig}}, renew); err != nil {
 		t.Fatal(err)
 	}
-	snap, _ = eng.Snapshot(context.Background(), ref)
+	if err := eng.IngestAndProcess(ctx, protocol.ProcessorStripe, http.Header{"Stripe-Signature": []string{renewSig}}, renew); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = eng.Snapshot(ctx, ref)
 	if snap.StateVersion != 2 || snap.Status != protocol.StatusActive {
 		t.Fatalf("renew %+v", snap)
 	}
+
+	// 4. Past due + recovery.
+	stripeStatus = "past_due"
+	pastDue := []byte(`{"id":"evt_stripe_pastdue","type":"invoice.payment_failed","created":1767225610,"data":{"object":{"id":"in_conf_2","parent":{"type":"subscription_details","subscription_details":{"subscription":"sub_conf_1"}}}}}`)
+	pastDueSig := stripeadapter.SignWebhookForTest(stripeWebhookSecret, pastDue, time.Now().UTC())
+	if err := eng.IngestAndProcess(ctx, protocol.ProcessorStripe, http.Header{"Stripe-Signature": []string{pastDueSig}}, pastDue); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = eng.Snapshot(ctx, ref)
+	if snap.Status != protocol.StatusPastDue || snap.StateVersion != 3 {
+		t.Fatalf("past_due %+v", snap)
+	}
+
+	stripeStatus = "active"
+	recoverEv := []byte(`{"id":"evt_stripe_recover","type":"customer.subscription.updated","created":1767225620,"data":{"object":{"id":"sub_conf_1"}}}`)
+	recoverSig := stripeadapter.SignWebhookForTest(stripeWebhookSecret, recoverEv, time.Now().UTC())
+	if err := eng.IngestAndProcess(ctx, protocol.ProcessorStripe, http.Header{"Stripe-Signature": []string{recoverSig}}, recoverEv); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = eng.Snapshot(ctx, ref)
+	if snap.Status != protocol.StatusActive || snap.StateVersion != 4 {
+		t.Fatalf("recover %+v", snap)
+	}
+
+	// 5. Portal session + GetSubscription reconciliation.
+	portalURL, err := ad.CreatePortalSession(ctx, "cus_conf_1", "https://app.example.com/billing")
+	if err != nil || !strings.Contains(portalURL, "billing.stripe.com") {
+		t.Fatalf("portal %q %v", portalURL, err)
+	}
+	reconciled, err := ad.GetSubscription(ctx, adapters.ProcessorSubscription{Family: protocol.ProcessorStripe, ProcessorSubscriptionID: "sub_conf_1"})
+	if err != nil || reconciled == nil || reconciled.Status != protocol.StatusActive {
+		t.Fatalf("reconcile %+v %v", reconciled, err)
+	}
+
+	// 6. Scheduled cancellation + immediate expiry.
+	if err := eng.CancelAtPeriodEnd(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = eng.Snapshot(ctx, ref)
+	if snap.Status != protocol.StatusCanceled || !snap.CancelAtPeriodEnd || cancelCalls != 1 {
+		t.Fatalf("cancel %+v calls=%d", snap, cancelCalls)
+	}
+	if err := eng.ExpireNow(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = eng.Snapshot(ctx, ref)
+	if snap.Status != protocol.StatusExpired || snap.CancelAtPeriodEnd || deleteCalls != 1 {
+		t.Fatalf("expire %+v deletes=%d", snap, deleteCalls)
+	}
+
 	rejectBadSignature(t, protocol.ProcessorStripe)
 }
 
-// TestConformanceRealAdyenAdapter drives the production Adyen adapter through local HTTP fixtures.
+// TestConformanceRealAdyenAdapter drives the production Adyen adapter through the full SPEC.md lifecycle.
 func TestConformanceRealAdyenAdapter(t *testing.T) {
 	fx := testdata.Load(t)
 	keys, err := hmac.DeriveKeys(fx.PairingRoot.ConfiguredHex)
@@ -129,13 +235,30 @@ func TestConformanceRealAdyenAdapter(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock := time.Unix(1767225605, 0).UTC()
+	paymentResultCode := "Refused"
+	paymentRefusalCode := "12"
+	paymentPSP := "pay_conf_refused"
+	sessionCalls := 0
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/checkout/"+adyenadapter.APIVersion+"/sessions", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
+		assertNoConsumerIdentity(t, string(raw))
 		var payload map[string]any
 		_ = json.Unmarshal(raw, &payload)
+		sessionCalls++
+		if ref, _ := payload["reference"].(string); strings.HasPrefix(ref, protocol.PaymentUpdatePrefix) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":          "CS_PM_1",
+				"sessionData": "session_data_pm_1",
+			})
+			return
+		}
 		if payload["mode"] != "hosted" {
-			t.Errorf("hosted mode required")
+			t.Errorf("hosted mode required for initial checkout")
+		}
+		if shopper, _ := payload["shopperReference"].(string); !strings.HasPrefix(shopper, protocol.ShopperPrefix) {
+			t.Errorf("shopperReference must use bridge-only sbr_ prefix, got %q", shopper)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id":        "CS_CONF_1",
@@ -143,11 +266,18 @@ func TestConformanceRealAdyenAdapter(t *testing.T) {
 			"expiresAt": clock.Add(protocol.CheckoutSessionTTL).Format(time.RFC3339),
 		})
 	})
-	mux.HandleFunc("/checkout/"+adyenadapter.APIVersion+"/payments", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"resultCode": "Authorised", "pspReference": "pay_conf_1"})
+	mux.HandleFunc("/checkout/"+adyenadapter.APIVersion+"/payments", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		assertNoConsumerIdentity(t, string(raw))
+		resp := map[string]any{"resultCode": paymentResultCode, "pspReference": paymentPSP}
+		if paymentRefusalCode != "" {
+			resp["refusalReasonCode"] = paymentRefusalCode
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
+
 	ad := adyenadapter.New("api", adyenHMACHex, "test", "")
 	ad.BaseURL = srv.URL
 	ad.Client = srv.Client()
@@ -168,13 +298,22 @@ func TestConformanceRealAdyenAdapter(t *testing.T) {
 		Box:      box,
 		Clock:    func() time.Time { return clock },
 	}
-	res, err := eng.StartCheckout(context.Background(), fx.StartToken.Token)
+	ctx := context.Background()
+
+	// 1. Checkout + exact retry idempotency.
+	res, err := eng.StartCheckout(ctx, fx.StartToken.Token)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(res.RedirectURL, "app.example.com") || res.RedirectURL == "" {
 		t.Fatalf("redirect %s", res.RedirectURL)
 	}
+	resRetry, err := eng.StartCheckout(ctx, fx.StartToken.Token)
+	if err != nil || !resRetry.Resumed || resRetry.RedirectURL != res.RedirectURL {
+		t.Fatalf("checkout retry = (%+v, %v)", resRetry, err)
+	}
+
+	// 2. Initial AUTHORISATION activation + duplicate webhook idempotency.
 	item := map[string]any{
 		"pspReference":        "psp_conf_1",
 		"originalReference":   "",
@@ -191,24 +330,84 @@ func TestConformanceRealAdyenAdapter(t *testing.T) {
 		"metadata.checkout_id":               "subchk_7f3a9c2e",
 	}
 	note, _ := json.Marshal(map[string]any{"notificationItems": []map[string]any{{"NotificationRequestItem": item}}})
-	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorAdyen, nil, note); err != nil {
+	if err := eng.IngestAndProcess(ctx, protocol.ProcessorAdyen, nil, note); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.IngestAndProcess(ctx, protocol.ProcessorAdyen, nil, note); err != nil {
 		t.Fatal(err)
 	}
 	ref := checkoutRef(t, mem)
-	snap, err := eng.Snapshot(context.Background(), ref)
-	if err != nil || snap.Status != protocol.StatusActive {
+	snap, err := eng.Snapshot(ctx, ref)
+	if err != nil || snap.Status != protocol.StatusActive || snap.StateVersion != 1 {
 		t.Fatalf("activate %+v %v", snap, err)
 	}
+
+	// 3. Scheduled renewal refusal -> past_due, then recovery -> active.
 	clock = protocol.AddCalendarMonths(clock, 1)
 	sched := &scheduler.Scheduler{Store: mem, Engine: eng, Adyen: ad, Box: box, Config: cfg, Clock: func() time.Time { return clock }}
 	eng.Clock = func() time.Time { return clock }
-	if err := sched.RunOnce(context.Background()); err != nil {
+	if err := sched.RunOnce(ctx); err != nil {
 		t.Fatal(err)
 	}
-	snap, _ = eng.Snapshot(context.Background(), ref)
-	if snap.Status != protocol.StatusActive || snap.StateVersion < 2 {
-		t.Fatalf("renew %+v", snap)
+	snap, _ = eng.Snapshot(ctx, ref)
+	if snap.Status != protocol.StatusPastDue || snap.StateVersion != 2 {
+		t.Fatalf("past_due %+v", snap)
 	}
+
+	paymentResultCode = "Authorised"
+	paymentRefusalCode = ""
+	paymentPSP = "pay_conf_ok"
+	clock = clock.Add(24 * time.Hour)
+	if err := sched.RunOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = eng.Snapshot(ctx, ref)
+	if snap.Status != protocol.StatusActive || snap.StateVersion != 3 {
+		t.Fatalf("recover %+v", snap)
+	}
+
+	// 4. Payment-method replacement session uses bridge-only shopper ref and zero value.
+	var shopperRef string
+	_ = mem.InTx(ctx, func(tx store.Tx) error {
+		sub, err := tx.GetSubscription(ref)
+		if err != nil {
+			return err
+		}
+		if sub.ProcessorShopperReference != nil {
+			shopperRef = *sub.ProcessorShopperReference
+		}
+		return nil
+	})
+	pmSession, err := ad.CreatePaymentUpdateSession(ctx, adapters.PaymentUpdateRequest{
+		CheckoutID:      "subchk_7f3a9c2e",
+		MerchantAccount: "ExampleMerchant",
+		CountryCode:     "CH",
+		Currency:        "USD",
+		AmountMinor:     0,
+		ReturnURL:       "https://app.example.com/billing",
+		ShopperRef:      shopperRef,
+		IdempotencyKey:  protocol.PaymentUpdatePrefix + "conf_1",
+	})
+	if err != nil || pmSession.ID != "CS_PM_1" || pmSession.SessionData == "" {
+		t.Fatalf("payment update session = (%+v, %v)", pmSession, err)
+	}
+
+	// 5. Scheduled cancellation + expiry.
+	if err := eng.CancelAtPeriodEnd(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = eng.Snapshot(ctx, ref)
+	if snap.Status != protocol.StatusCanceled || !snap.CancelAtPeriodEnd {
+		t.Fatalf("cancel %+v", snap)
+	}
+	if err := eng.ExpireNow(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = eng.Snapshot(ctx, ref)
+	if snap.Status != protocol.StatusExpired || snap.CancelAtPeriodEnd {
+		t.Fatalf("expire %+v", snap)
+	}
+
 	rejectBadSignature(t, protocol.ProcessorAdyen)
 }
 

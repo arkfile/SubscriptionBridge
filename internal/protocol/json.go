@@ -60,7 +60,7 @@ func UnmarshalStrict(raw []byte, dest any, allowed []string) error {
 		if _, ok := allow[key]; !ok {
 			return fmt.Errorf("%w: %s", ErrUnknownField, key)
 		}
-		if err := skipValue(dec); err != nil {
+		if err := skipNonNullValue(dec); err != nil {
 			return err
 		}
 	}
@@ -106,12 +106,28 @@ func UnmarshalStrict(raw []byte, dest any, allowed []string) error {
 	return nil
 }
 
+// skipNonNullValue rejects top-level JSON null values for required protocol fields.
+func skipNonNullValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
+	}
+	if tok == nil {
+		return fmt.Errorf("%w: null field value", ErrInvalidJSON)
+	}
+	return skipDelimited(dec, tok)
+}
+
 // skipValue advances the decoder past one JSON value during the allow-list pass.
 func skipValue(dec *json.Decoder) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 	}
+	return skipDelimited(dec, tok)
+}
+
+func skipDelimited(dec *json.Decoder, tok json.Token) error {
 	if delim, ok := tok.(json.Delim); ok {
 		switch delim {
 		case '{', '[':

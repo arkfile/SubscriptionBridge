@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/arkfile/SubscriptionBridge/internal/adapters"
@@ -29,6 +31,21 @@ func main() {
 		os.Exit(1)
 	}
 	mem := store.NewMemory(nil)
+	plans := map[string]config.Plan{}
+	for _, rawID := range strings.Split(getenv("BRIDGE_MOCK_PLANS", "plan_500gb"), ",") {
+		planID := strings.TrimSpace(rawID)
+		if planID == "" {
+			continue
+		}
+		plans[planID] = config.Plan{
+			Processor:   protocol.ProcessorStripe,
+			Currency:    "USD",
+			AmountMinor: 500,
+			Interval:    "month",
+			Stripe:      config.StripePlan{PriceID: "price_fake_" + planID},
+			Adyen:       config.AdyenPlan{MerchantAccount: "MockMerchant", CountryCode: "CH"},
+		}
+	}
 	cfg := config.Config{
 		PublicURL:          "http://127.0.0.1:8787",
 		ConsumerWebhookURL: getenv("CONSUMER_WEBHOOK_URL", "http://127.0.0.1:9/webhook"),
@@ -36,9 +53,7 @@ func main() {
 		DefaultProcessor:   protocol.ProcessorStripe,
 		Catalog: config.Catalog{
 			DefaultProcessor: protocol.ProcessorStripe,
-			Plans: map[string]config.Plan{
-				"plan_500gb": {Processor: protocol.ProcessorStripe, Currency: "USD", AmountMinor: 500, Interval: "month", Stripe: config.StripePlan{PriceID: "price_fake"}},
-			},
+			Plans:            plans,
 		},
 	}
 	eng := &engine.Engine{
@@ -51,8 +66,28 @@ func main() {
 		},
 		Log: slog.New(slog.NewTextHandler(os.Stdout, nil)),
 	}
-	api := &httpapi.Server{Engine: eng, Store: mem, Keys: keys, Health: func() error { return nil }, EnableMock: true}
-	n := &notify.Notifier{Store: mem, Keys: keys, WebhookURL: cfg.ConsumerWebhookURL}
+	var webhookClient *http.Client
+	if os.Getenv("BRIDGE_MOCK_INSECURE_WEBHOOK_TLS") == "true" {
+		webhookClient = &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // local self-signed dev consumer only
+			},
+		}
+	}
+	n := &notify.Notifier{Store: mem, Keys: keys, WebhookURL: cfg.ConsumerWebhookURL, Client: webhookClient}
+	api := &httpapi.Server{
+		Engine:      eng,
+		Store:       mem,
+		Keys:        keys,
+		Health:      func() error { return nil },
+		EnableMock:  true,
+		MockDeliver: n.RunOnce,
+		MockReplay:  n.DeliverBytes,
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go n.Loop(ctx, time.Second)

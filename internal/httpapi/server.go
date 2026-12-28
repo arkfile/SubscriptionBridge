@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -22,13 +24,15 @@ const (
 )
 
 type Server struct {
-	Engine     *engine.Engine
-	Store      store.Store
-	Keys       hmac.Keys
-	Log        *slog.Logger
-	Clock      func() time.Time
-	Health     func() error
-	EnableMock bool
+	Engine      *engine.Engine
+	Store       store.Store
+	Keys        hmac.Keys
+	Log         *slog.Logger
+	Clock       func() time.Time
+	Health      func() error
+	EnableMock  bool
+	MockDeliver func(ctx context.Context) error
+	MockReplay  func(ctx context.Context, body []byte) error
 }
 
 // Handler registers production protocol routes; mock helpers are opt-in.
@@ -265,7 +269,30 @@ func (s *Server) mockActivate(w http.ResponseWriter, r *http.Request) {
 		writeClientError(w, http.StatusBadRequest)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	var subRef string
+	_ = s.Store.InTx(r.Context(), func(tx store.Tx) error {
+		co, err := tx.GetCheckout(id)
+		if err != nil {
+			return err
+		}
+		if co.SubscriptionRef != nil {
+			subRef = *co.SubscriptionRef
+		}
+		return nil
+	})
+	status := "queued"
+	if s.MockDeliver != nil {
+		if err := s.MockDeliver(r.Context()); err != nil {
+			writeClientError(w, http.StatusBadGateway)
+			return
+		}
+		status = "delivered"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"subscription_ref": subRef,
+		"status":           status,
+	})
 }
 
 // mockExpire is a test helper that expires a subscription immediately.
@@ -283,10 +310,17 @@ func (s *Server) mockExpire(w http.ResponseWriter, r *http.Request) {
 		writeClientError(w, http.StatusBadRequest)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	if s.MockDeliver != nil {
+		if err := s.MockDeliver(r.Context()); err != nil {
+			writeClientError(w, http.StatusBadGateway)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "expired"})
 }
 
-// mockReplay requeues the latest stored callback for a subscription.
+// mockReplay redelivers the latest stored callback bytes for a subscription.
 func (s *Server) mockReplay(w http.ResponseWriter, r *http.Request) {
 	ref := strings.TrimSpace(r.URL.Query().Get("subscription_ref"))
 	if ref == "" {
@@ -296,6 +330,32 @@ func (s *Server) mockReplay(w http.ResponseWriter, r *http.Request) {
 		body, _ := readBody(r, 4096)
 		_ = protocol.UnmarshalStrict(body, &payload, []string{"subscription_ref"})
 		ref = payload.SubscriptionRef
+	}
+	if s.MockReplay != nil {
+		var body []byte
+		err := s.Store.InTx(r.Context(), func(tx store.Tx) error {
+			ev, err := tx.LatestOutbound(ref)
+			if err != nil {
+				return err
+			}
+			body = append([]byte(nil), ev.PayloadBody...)
+			return nil
+		})
+		if err != nil {
+			writeClientError(w, http.StatusNotFound)
+			return
+		}
+		if err := s.MockReplay(r.Context(), body); err != nil {
+			writeClientError(w, http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"success":          true,
+			"subscription_ref": ref,
+			"status":           "delivered",
+		})
+		return
 	}
 	if err := s.Engine.ReplayLatest(r.Context(), ref, "mock-replay", "mock"); err != nil {
 		writeClientError(w, http.StatusBadRequest)

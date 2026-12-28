@@ -157,4 +157,37 @@ func TestReturnURLNormalization(t *testing.T) {
 	if _, err := protocol.NormalizeReturnURL("https://example.com/x#frag"); err == nil {
 		t.Fatal("fragment")
 	}
+	if _, err := protocol.NormalizeReturnURL("https://example.com/x#"); err == nil {
+		t.Fatal("bare fragment")
+	}
+	if got, err := protocol.NormalizeReturnURL("http://127.0.0.1:80/x"); err != nil || got != "http://127.0.0.1/x" {
+		t.Fatalf("loopback :80 = (%q, %v)", got, err)
+	}
+}
+
+// TestProtocolNegativeParityVectors mirrors consumer negative-vector checks.
+func TestProtocolNegativeParityVectors(t *testing.T) {
+	fx := testdata.Load(t)
+	nullCB := strings.Replace(fx.Callback.BodyJSONUTF8, `"cancel_at_period_end":false`, `"cancel_at_period_end":null`, 1)
+	if _, err := protocol.ParseCallback([]byte(nullCB)); err == nil {
+		t.Fatal("null callback field should fail")
+	}
+	nullSnap := strings.Replace(fx.Snapshot.BodyJSONUTF8, `"state_version":1`, `"state_version":null`, 1)
+	if _, err := protocol.ParseSnapshot([]byte(nullSnap)); err == nil {
+		t.Fatal("null snapshot field should fail")
+	}
+	for name, raw := range map[string]string{
+		"null_iat":  `{"checkout_id":"subchk_7f3a9c2e","plan_id":"plan_500gb","return_url":"https://app.example.com/billing/return","iat":null,"exp":1767226500}`,
+		"float_iat": `{"checkout_id":"subchk_7f3a9c2e","plan_id":"plan_500gb","return_url":"https://app.example.com/billing/return","iat":1767225600.0,"exp":1767226500}`,
+		"sci_exp":   `{"checkout_id":"subchk_7f3a9c2e","plan_id":"plan_500gb","return_url":"https://app.example.com/billing/return","iat":1767225600,"exp":1e9}`,
+		"bad_id":    `{"checkout_id":"chk_wrong","plan_id":"plan_500gb","return_url":"https://app.example.com/billing/return","iat":1767225600,"exp":1767226500}`,
+	} {
+		if _, err := protocol.ParseStartClaims([]byte(raw)); err == nil {
+			t.Fatalf("%s should fail", name)
+		}
+	}
+	badPortal := `{"subscription_ref":"bad_sub","return_url":"https://app.example.com/billing","iat":1767225600,"exp":1767226500}`
+	if _, err := protocol.ParsePortalClaims([]byte(badPortal)); err == nil {
+		t.Fatal("invalid portal subscription_ref should fail")
+	}
 }
