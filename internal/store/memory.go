@@ -51,8 +51,8 @@ func (m *Memory) SchemaVersion(context.Context) (int, error) { return m.schema, 
 // Now returns the store clock truncated to UTC seconds.
 func (m *Memory) Now() time.Time { return protocol.TruncateUTC(m.now()) }
 
-// InTx runs fn under a mutex; nested InTx deadlocks.
-func (m *Memory) InTx(_ context.Context, fn func(Tx) error) error {
+// Apply runs fn under a mutex; nested Apply deadlocks.
+func (m *Memory) Apply(_ context.Context, fn func(Tx) error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	snap := m.snapshot()
@@ -139,9 +139,16 @@ func (t *memTx) GetCheckout(id string) (Checkout, error) {
 	return c, nil
 }
 
-// GetCheckoutForUpdate loads a checkout with a row lock.
-func (t *memTx) GetCheckoutForUpdate(id string) (Checkout, error) {
-	return t.GetCheckout(id)
+// ExpectCheckoutStatus fails if the checkout is missing or has another status.
+func (t *memTx) ExpectCheckoutStatus(id, status string) error {
+	c, err := t.GetCheckout(id)
+	if err != nil {
+		return err
+	}
+	if c.Status != status {
+		return ErrAssertFailed
+	}
+	return nil
 }
 
 // UpdateCheckout writes checkout status and bound identifiers.
@@ -193,9 +200,16 @@ func (t *memTx) GetSubscription(ref string) (Subscription, error) {
 	return s, nil
 }
 
-// GetSubscriptionForUpdate loads a subscription with a row lock.
-func (t *memTx) GetSubscriptionForUpdate(ref string) (Subscription, error) {
-	return t.GetSubscription(ref)
+// ExpectSubscriptionVersion fails if the stored version no longer matches.
+func (t *memTx) ExpectSubscriptionVersion(ref string, version int64) error {
+	s, err := t.GetSubscription(ref)
+	if err != nil {
+		return err
+	}
+	if s.StateVersion != version {
+		return ErrAssertFailed
+	}
+	return nil
 }
 
 // GetSubscriptionByCheckout finds the subscription bound to a checkout.
@@ -493,6 +507,18 @@ func (t *memTx) ClaimProcessorEvent(family, id, processingKey string, now time.T
 	return e, leaseRow, nil
 }
 
+// ExpectProcessorFence fails if the event claim token or fence no longer matches.
+func (t *memTx) ExpectProcessorFence(family, id, claimToken string, fence int64) error {
+	e, err := t.GetProcessorEvent(family, id)
+	if err != nil {
+		return err
+	}
+	if e.ProcessingState != "running" || e.ClaimToken == nil || *e.ClaimToken != claimToken || e.FencingToken != fence {
+		return ErrNotOwned
+	}
+	return nil
+}
+
 // FinishProcessorEvent commits processing outcome if this worker still owns the lease.
 func (t *memTx) FinishProcessorEvent(family, id, claimToken string, fence int64, state string, subRef *string, now time.Time) error {
 	e, err := t.GetProcessorEvent(family, id)
@@ -630,8 +656,8 @@ func (t *memTx) actionDue(a ScheduledAction, now time.Time, status string) bool 
 	return true
 }
 
-// LockDueAction returns one due action of the requested status and kinds without claiming it.
-func (t *memTx) LockDueAction(now time.Time, status string, kinds ...string) (ScheduledAction, error) {
+// peekDueAction returns one due action of the requested status and kinds without claiming it.
+func (t *memTx) peekDueAction(now time.Time, status string, kinds ...string) (ScheduledAction, error) {
 	var chosen *ScheduledAction
 	for _, a := range t.m.actions {
 		if !t.actionDue(a, now, status) || !kindAllowed(kinds, a.ActionType) {
@@ -680,11 +706,23 @@ func (t *memTx) ClaimAction(actionID string, now time.Time, lease time.Duration)
 
 // ClaimDueAction locks and claims one due scheduled action of the requested status and kinds.
 func (t *memTx) ClaimDueAction(now time.Time, lease time.Duration, status string, kinds ...string) (ScheduledAction, error) {
-	a, err := t.LockDueAction(now, status, kinds...)
+	a, err := t.peekDueAction(now, status, kinds...)
 	if err != nil {
 		return ScheduledAction{}, err
 	}
 	return t.ClaimAction(a.ActionID, now, lease)
+}
+
+// ExpectActionFence fails if the action claim token or fence no longer matches.
+func (t *memTx) ExpectActionFence(actionID, claimToken string, fence int64) error {
+	a, err := t.GetAction(actionID)
+	if err != nil {
+		return err
+	}
+	if a.Status != "running" || a.ClaimToken == nil || *a.ClaimToken != claimToken || a.FencingToken != fence {
+		return ErrNotOwned
+	}
+	return nil
 }
 
 // FinishAction completes or reschedules a claimed action if the fence still matches.

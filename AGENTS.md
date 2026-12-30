@@ -95,7 +95,7 @@ Cryptographic comparisons must use constant-time comparison functions.
 
 ## Transactional State Changes
 
-A consumer-visible state change and its outbound event must be committed in the same PostgreSQL transaction.
+A consumer-visible state change and its outbound event must be committed in the same rqlite write request.
 
 Never:
 
@@ -105,9 +105,9 @@ Never:
 - Mark a provider webhook processed before its state effects are durable.
 - Perform a second charge because the result of the first request is uncertain.
 
-Use row locks, unique constraints, stable idempotency keys, leases, and `FOR UPDATE SKIP LOCKED` where defined by the specification.
+Use unique constraints, stable idempotency keys, leases, fencing tokens, and asserted write requests where defined by the specification. Do not use `gorqlite/stdlib`, `database/sql` transactions, or interactive `BEGIN`/`COMMIT` against rqlite.
 
-External API calls cannot be made atomic with PostgreSQL. Design each workflow so process termination before, during, or after an external call can be recovered without duplicate state transitions or duplicate charges.
+External API calls cannot be made atomic with rqlite. Design each workflow so process termination before, during, or after an external call can be recovered without duplicate state transitions or duplicate charges.
 
 ## Outbound Callback Delivery
 
@@ -116,7 +116,7 @@ The outbound event table is an immutable transactional outbox.
 The notifier must:
 
 - Claim due rows with a bounded lease and conditional ownership.
-- Send the authoritative stored callback bytes without reconstructing the payload from JSONB.
+- Send the authoritative stored callback bytes without reconstructing the payload from JSON text.
 - Sign each attempt with the derived callback key.
 - Treat any 2xx response as delivered.
 - Retry only the response classes defined in `SPEC.md`.
@@ -124,7 +124,7 @@ The notifier must:
 - Record bounded, non-sensitive error classifications.
 - Permit safe replay through the operator CLI.
 
-The authoritative callback body is `BYTEA`, not JSONB. Delivery state is explicitly `pending`, `delivered`, `dead_lettered`, or `abandoned`; terminal rows are not due. Requeue and abandonment are audited and preserve the event ID, state version, and exact body.
+The authoritative callback body is `BLOB`, not JSON text. Delivery state is explicitly `pending`, `delivered`, `dead_lettered`, or `abandoned`; terminal rows are not due. Requeue and abandonment are audited and preserve the event ID, state version, and exact body.
 
 Notifier claims use random claim tokens and monotonically increasing fencing tokens. Claim, reclaim, delivery completion, retry scheduling, and terminal transitions must conditionally verify ownership so an expired notifier cannot commit a stale result.
 
@@ -156,9 +156,9 @@ Stripe owns the recurring subscription schedule.
 
 Do not infer successful payment from `checkout.session.completed` alone. Retrieve authoritative Stripe subscription state before activation or transition.
 
-Late Stripe events must not regress state. Insert the provider event idempotently, retrieve current provider state, lock the local subscription, and calculate the transition from authoritative state.
+Late Stripe events must not regress state. Insert the provider event idempotently, retrieve current provider state, assert the local subscription version, and calculate the transition from authoritative state.
 
-Do not hold a transaction or row lock while retrieving Stripe. Stripe processing leases use random claim tokens and monotonically increasing fencing tokens. Every claim or expired-lease reclaim increments the fence. A worker may commit only when the processing action ID, `running` state, claim token, and fencing token still match; otherwise it discards its observation.
+Do not hold a database write request while retrieving Stripe. Stripe processing leases use random claim tokens and monotonically increasing fencing tokens. Every claim or expired-lease reclaim increments the fence. A worker may commit only when the processing action ID, `running` state, claim token, and fencing token still match; otherwise it discards its observation.
 
 Unknown Stripe price IDs must be quarantined for operator action. Never silently map an unknown price to a local plan.
 
@@ -192,7 +192,7 @@ Renewals and canceled-subscription expiry use generalized durable scheduled acti
 
 ## Database Requirements
 
-PostgreSQL is the production and integration-test database. Do not substitute SQLite for database behavior tests.
+rqlite is the production and integration-test database. Start every node with `-fk`, auth, and loopback binds. Do not substitute a memory store or an unauthenticated SQLite file for database-behavior tests. Do not share Arkfile's rqlite cluster, ports, auth file, or data directory.
 
 Use explicit migrations. Production startup checks schema compatibility but does not silently apply migrations.
 
@@ -306,7 +306,7 @@ Health endpoints must not disclose configuration or credentials.
 
 ## Deployment
 
-VPS install and update use `scripts/deploy.sh`. Do not invent an alternate installer, assume a product hostname, or hard-code a consumer webhook path. The public domain and full consumer callback URL are operator inputs. The script installs Debian or RHEL-family packages and pinned Go, then builds Caddy with xcaddy and `caddy-dns/desec` using the versions pinned at the top of `scripts/deploy.sh`. TLS is Caddy with Let's Encrypt DNS-01 via deSEC; the bridge binds loopback HTTP. Production startup still does not apply migrations. Suggested subdomains are things like `billing.`, `pay.`, `subscriptions.`, but the choice is up to the operator.
+Install and update use the local/test/prod wrappers around `scripts/deploy.sh`. Do not invent an alternate installer, assume a product hostname, or hard-code a consumer webhook path. The public domain and full consumer callback URL are operator inputs for VPS profiles. The scripts install Debian or RHEL-family packages and pinned Go, build pinned rqlite from source, autogenerate rqlite credentials, and build Caddy with xcaddy and `caddy-dns/desec` using the versions pinned in `scripts/setup/build-config.sh`. TLS is Caddy with Let's Encrypt DNS-01 via deSEC; the bridge binds loopback HTTP. Bridge rqlite listens on loopback `14001`/`14002` with `-fk` and auth. Production and test deploys refuse a host that appears to run Arkfile. Production startup still does not apply migrations. Suggested subdomains are things like `billing.`, `pay.`, `subscriptions.`, but the choice is up to the operator.
 
 ## TypeScript assets
 
@@ -337,9 +337,10 @@ Maintain:
 - Callback byte-identity and delivery terminal-state tests
 - Token lifetime and pairing-root representation tests
 - Canceled-subscription expiry tests
-- PostgreSQL integration tests
+- rqlite integration tests
 - Common adapter conformance tests
 - Cross-repository consumer tests
+- Local process e2e via `bash scripts/testing/e2e-test.sh` (developer user only; refuses root)
 
 Run the established repository commands rather than inventing alternate build paths. Once the repository scaffolding exists, the expected baseline is:
 
@@ -347,6 +348,7 @@ Run the established repository commands rather than inventing alternate build pa
 go test ./...
 go test -race ./...
 go vet ./...
+bash scripts/testing/e2e-test.sh
 ```
 
 ## Using Git

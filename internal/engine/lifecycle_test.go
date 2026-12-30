@@ -120,7 +120,7 @@ func TestActivateAndNotifierByteIdentity(t *testing.T) {
 		t.Fatal("retry must reuse exact bytes")
 	}
 	var delivered int
-	_ = mem.InTx(ctx, func(tx store.Tx) error {
+	_ = mem.Apply(ctx, func(tx store.Tx) error {
 		ev, err := tx.ListOutbound(protocol.DeliveryDelivered, 10)
 		delivered = len(ev)
 		return err
@@ -142,7 +142,7 @@ func TestActivateAndNotifierByteIdentity(t *testing.T) {
 func mustSub(t *testing.T, mem *store.Memory) string {
 	t.Helper()
 	var ref string
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			t.Fatal(err)
@@ -182,8 +182,8 @@ func TestRolledBackActivationLeavesNoEvent(t *testing.T) {
 	if _, err := eng.StartCheckout(ctx, fx.StartToken.Token); err != nil {
 		t.Fatal(err)
 	}
-	err := mem.InTx(ctx, func(tx store.Tx) error {
-		c, err := tx.GetCheckoutForUpdate("subchk_7f3a9c2e")
+	err := mem.Apply(ctx, func(tx store.Tx) error {
+		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
 		}
@@ -196,7 +196,7 @@ func TestRolledBackActivationLeavesNoEvent(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected rollback")
 	}
-	_ = mem.InTx(ctx, func(tx store.Tx) error {
+	_ = mem.Apply(ctx, func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			t.Fatal(err)

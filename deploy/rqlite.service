@@ -1,0 +1,33 @@
+[Unit]
+Description=Subscription Bridge rqlite
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bridge-rqlite
+Group=bridge-rqlite
+WorkingDirectory=/var/lib/subscription-bridge/rqlite
+ExecStart=/usr/local/bin/rqlited \
+  -fk \
+  -auth /etc/subscription-bridge/rqlite-auth.json \
+  -http-addr 127.0.0.1:14001 \
+  -raft-addr 127.0.0.1:14002 \
+  -http-adv-addr 127.0.0.1:14001 \
+  -raft-adv-addr 127.0.0.1:14002 \
+  -bootstrap-expect 1 \
+  /var/lib/subscription-bridge/rqlite
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/subscription-bridge/rqlite
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

@@ -66,7 +66,7 @@ func RandomClaimToken() ([16]byte, error) {
 	if _, err := rand.Read(b[:]); err != nil {
 		return b, err
 	}
-	// RFC 4122 UUID v4 variant bits keep the token UUID-shaped for the UUID column.
+	// RFC 4122 UUID v4 variant bits keep the token UUID-shaped.
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return b, nil

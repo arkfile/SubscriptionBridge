@@ -20,7 +20,7 @@ func TestDeadLetterOnOther4xx(t *testing.T) {
 	keys, _ := hmac.DeriveKeys(fx.PairingRoot.ConfiguredHex)
 	now := time.Unix(1767225605, 0).UTC()
 	mem := store.NewMemory(func() time.Time { return now })
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		shopper := "sbr_test"
 		_ = tx.InsertCheckout(store.Checkout{
 			CheckoutID: "subchk_7f3a9c2e", PlanID: "plan_500gb", NormalizedReturnURL: "https://app.example.com/",
@@ -47,7 +47,7 @@ func TestDeadLetterOnOther4xx(t *testing.T) {
 	if err := n.RunOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		ev, err := tx.GetOutbound("evt_550e8400-e29b-41d4-a716-446655440000")
 		if err != nil {
 			t.Fatal(err)
@@ -75,7 +75,7 @@ func TestStuckDeliveryAlertsAt1hAnd24h(t *testing.T) {
 	created := time.Unix(1767225605, 0).UTC()
 	now := created
 	mem := store.NewMemory(func() time.Time { return now })
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		shopper := "sbr_alert"
 		_ = tx.InsertCheckout(store.Checkout{
 			CheckoutID: "subchk_7f3a9c2e", PlanID: "plan_500gb", NormalizedReturnURL: "https://app.example.com/",

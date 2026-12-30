@@ -37,10 +37,10 @@ Immediate cancel on the Adyen portal expires the subscription now, and only when
 ## Backup and restore
 
 1. Stop the bridge process (or keep it read-only) before a logical restore.
-2. Backup with PostgreSQL tools only, for example `pg_dump --format=custom` of the bridge database. Do not copy data-encryption keys into the dump notes or tickets.
-3. Restore with `pg_restore` onto an empty database, then `bridge-cli migrate` if the dump predates the current schema.
+2. Take an rqlite backup/snapshot of the bridge database. Do not copy data-encryption keys into the dump notes or tickets.
+3. Restore onto an empty rqlite node started with the same `-fk`, auth, and loopback model, then `bridge-cli migrate` if the snapshot predates the current schema.
 4. Confirm `bridge-cli health` and `bridge-cli scheduler-status` before enabling the scheduler.
-5. Pairing root, `ADYEN_DATA_ENCRYPTION_KEY`, and provider secrets are not in the database; restore them from the secret manager separately. A dump without the matching encryption key cannot decrypt stored payment methods or replay bodies.
+5. Pairing root, rqlite credentials, `ADYEN_DATA_ENCRYPTION_KEY`, and provider secrets are not in the database dump; restore them from the secret manager separately. A restore without the matching encryption key cannot decrypt stored payment methods or replay bodies.
 
 ## After restore
 

@@ -368,7 +368,7 @@ func TestConformanceRealAdyenAdapter(t *testing.T) {
 
 	// 4. Payment-method replacement session uses bridge-only shopper ref and zero value.
 	var shopperRef string
-	_ = mem.InTx(ctx, func(tx store.Tx) error {
+	_ = mem.Apply(ctx, func(tx store.Tx) error {
 		sub, err := tx.GetSubscription(ref)
 		if err != nil {
 			return err
@@ -415,7 +415,7 @@ func TestConformanceRealAdyenAdapter(t *testing.T) {
 func checkoutRef(t *testing.T, mem *store.Memory) string {
 	t.Helper()
 	var ref string
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err

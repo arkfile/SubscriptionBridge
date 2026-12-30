@@ -2,7 +2,9 @@
 
 Local fixture tests do not replace live Stripe or Adyen test-platform cycles. Run this checklist before enabling paid checkout.
 
-Do not log pairing roots, derived keys, provider credentials, payment-method references, shopper references, or raw provider payloads.
+Do not log pairing roots, derived keys, provider credentials, payment-method references, shopper references, rqlite passwords, or raw provider payloads.
+
+Before live cycles, confirm `bridge-cli health` succeeds against the dedicated rqlite node and that the schema version matches.
 
 ## Stripe test mode
 

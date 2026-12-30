@@ -1,7 +1,9 @@
 [Unit]
 Description=Subscription Bridge
-After=network-online.target
+After=network-online.target subscription-bridge-rqlite.service
 Wants=network-online.target
+# rqlite is a host or sibling service on loopback 14001. Do not attach this
+# container to Arkfile's rqlite cluster.
 
 [Container]
 Image=localhost/subscription-bridge:latest

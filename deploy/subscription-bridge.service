@@ -1,6 +1,7 @@
 [Unit]
 Description=Subscription Bridge
-After=network-online.target
+After=network-online.target subscription-bridge-rqlite.service
+Requires=subscription-bridge-rqlite.service
 Wants=network-online.target
 
 [Service]

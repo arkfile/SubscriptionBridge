@@ -19,10 +19,10 @@ type txTrackingStore struct {
 	inTx atomic.Bool
 }
 
-func (s *txTrackingStore) InTx(ctx context.Context, fn func(store.Tx) error) error {
+func (s *txTrackingStore) Apply(ctx context.Context, fn func(store.Tx) error) error {
 	s.inTx.Store(true)
 	defer s.inTx.Store(false)
-	return s.Store.InTx(ctx, fn)
+	return s.Store.Apply(ctx, fn)
 }
 
 type txAssertingAdapter struct {
@@ -44,7 +44,7 @@ func TestReconcileCallsProviderOutsideTransaction(t *testing.T) {
 	now := time.Unix(1767225605, 0).UTC()
 	mem := store.NewMemory(func() time.Time { return now })
 	subID := "sub_stripe_1"
-	if err := mem.InTx(context.Background(), func(tx store.Tx) error {
+	if err := mem.Apply(context.Background(), func(tx store.Tx) error {
 		if err := tx.InsertCheckout(store.Checkout{
 			CheckoutID:             "subchk_reconcile_1",
 			PlanID:                 "plan_500gb",
@@ -87,12 +87,12 @@ func TestReconcileCallsProviderOutsideTransaction(t *testing.T) {
 }
 
 func TestSanitizeErrorRedactsCredentials(t *testing.T) {
-	err := errors.New("connect postgres://bridge_app:SuperSecretPass123@db.internal:5432/bridge?sslmode=require failed")
+	err := errors.New("connect http://bridge-db:SuperSecretPass123@127.0.0.1:14001 failed")
 	got := sanitizeError(err)
-	if strings.Contains(got, "SuperSecretPass123") || strings.Contains(got, "bridge_app") {
+	if strings.Contains(got, "SuperSecretPass123") || strings.Contains(got, "bridge-db") {
 		t.Fatalf("credentials leaked in sanitized error: %q", got)
 	}
-	if !strings.Contains(got, "postgres://[redacted]@db.internal:5432/bridge") {
+	if !strings.Contains(got, "http://[redacted]@127.0.0.1:14001") {
 		t.Fatalf("unexpected sanitized format: %q", got)
 	}
 }

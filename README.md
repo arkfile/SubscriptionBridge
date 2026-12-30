@@ -113,7 +113,7 @@ The canonical cross-repository vectors and exact wire examples are in `fixtures/
 ```text
 Browser -> TLS proxy -> Subscription Bridge -> Processor API
                               |
-                              +-> PostgreSQL
+                              +-> dedicated rqlite
                               |
                               +-> signed callback -> Consumer application
 Consumer -> signed browser token -> /v1/start or /v1/portal
@@ -126,20 +126,32 @@ Adyen  -> authenticated webhook -> /v1/webhooks/adyen  -> Adyen adapter
 
 Each v1 deployment serves one consumer application. The public hostname and consumer callback URL are operator-supplied; the repository does not assume a product domain.
 
-On a dedicated VPS with Debian/Ubuntu or RHEL-family Linux and managed PostgreSQL in the same region:
+On a dedicated VPS with Debian/Ubuntu or RHEL-family Linux:
 
 ```bash
-sudo bash scripts/deploy.sh install \
+sudo bash scripts/prod-deploy.sh \
   --domain billing.example.com \
   --consumer-url https://app.example.com/api/webhooks/subscription-bridge \
   --acme-email ops@example.com \
   --migrate
 ```
 
+Use `scripts/test-deploy.sh` for a test VPS and `scripts/local-deploy.sh` for a local/LAN install. Production and test deploys refuse a host that appears to run Arkfile.
+
 The script installs host packages (`curl`, `git`, `openssl`, `ufw` or `firewalld`, and related tools) and pinned Go 1.27.5 from go.dev when the compiler is missing or too old. Distro `golang` packages are not used. It then builds Caddy v2.11.9 with xcaddy v0.4.6 and `github.com/caddy-dns/desec@v1.1.0`, verifies the `dns.providers.desec` module, and installs the binary to `/usr/local/bin/caddy`. xcaddy and deSEC match Arkfile's VPS pins. Caddy is the current 2.11 security release.
 
-`update` rebuilds `bridge` and `bridge-cli`, refreshes systemd units and the Caddyfile, and restarts services without rewriting `bridge.env` or `plans.yaml`. Pass `--rebuild-caddy` only when the pinned Caddy/deSEC binary must be replaced.
+`prod-update.sh`, `test-update.sh`, and `local-update.sh` rebuild `bridge` and `bridge-cli`, refresh systemd units, and restart services without rewriting `bridge.env`, rqlite credentials, rqlite data, or `plans.yaml`. Pass `--rebuild-caddy` only when the pinned Caddy/deSEC binary must be replaced. Pass `--force-rebuild-rqlite` only when the pinned rqlite binary must be replaced.
 
-The deSEC token and database URL are prompted. `scripts/deploy.sh` generates a pairing root on first install if you do not paste an existing one; configure that same 64-character lowercase hex value on the consumer. Production startup does not apply migrations; `bridge-cli migrate` (or `--migrate`) does. If `plans.yaml` still has placeholder SKUs or processor credentials are incomplete, Caddy still serves TLS and the bridge unit is left stopped until `bridge-cli check-config` succeeds.
+The deSEC token is prompted. First install autogenerates the rqlite password and writes it to `bridge.env` and `/etc/subscription-bridge/rqlite-auth.json`. The operator is not asked for a database URL or password. The deploy scripts generate a pairing root on first install if you do not paste an existing one; configure that same 64-character lowercase hex value on the consumer. Production startup does not apply migrations; `bridge-cli migrate` (or `--migrate`) does. If `plans.yaml` still has placeholder SKUs or processor credentials are incomplete, Caddy still serves TLS and the bridge unit is left stopped until `bridge-cli check-config` succeeds.
 
 See `SPEC.md` section 13, `deploy/Caddyfile.prod`, and `deploy/bridge.env.example`.
+
+## Local e2e
+
+Run the process-level suite as your regular user, never as root:
+
+```bash
+bash scripts/testing/e2e-test.sh
+```
+
+The script starts a throwaway authenticated rqlite node, migrates, and runs the real `bridge` and `bridge-cli` binaries against a mock consumer. It uses loopback-only fake processors so checkout, webhooks, callbacks, portal cancel, CLI inspection, and restart recovery can be exercised without live Stripe or Adyen credentials. Live processor cycles in `docs/runbooks/live-processor-checklist.md` are still required before production checkout.

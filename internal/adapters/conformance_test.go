@@ -85,7 +85,7 @@ func runConformance(t *testing.T, family string) {
 		}
 	}
 	ref := ""
-	_ = mem.InTx(ctx, func(tx store.Tx) error {
+	_ = mem.Apply(ctx, func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -199,7 +199,7 @@ func runAdyenLifecycle(t *testing.T, eng *engine.Engine, ad *fake.Adapter, mem *
 		t.Fatalf("recover %s", snap.Status)
 	}
 	var attemptRef string
-	_ = mem.InTx(ctx, func(tx store.Tx) error {
+	_ = mem.Apply(ctx, func(tx store.Tx) error {
 		atts, err := tx.ListAttempts([]string{"authorized"}, 10)
 		if err != nil || len(atts) == 0 {
 			return err

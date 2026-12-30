@@ -53,13 +53,13 @@ func TestAdyenPaymentMethodReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ref string
-	_ = mem.InTx(ctx, func(tx store.Tx) error {
+	_ = mem.Apply(ctx, func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
 		}
 		ref = *c.SubscriptionRef
-		sub, err := tx.GetSubscriptionForUpdate(ref)
+		sub, err := tx.GetSubscription(ref)
 		if err != nil {
 			return err
 		}
@@ -79,7 +79,7 @@ func TestAdyenPaymentMethodReplacement(t *testing.T) {
 	if err := eng.IngestAndProcess(ctx, protocol.ProcessorAdyen, nil, second); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(ctx, func(tx store.Tx) error {
+	_ = mem.Apply(ctx, func(tx store.Tx) error {
 		sub, err := tx.GetSubscription(ref)
 		if err != nil {
 			return err

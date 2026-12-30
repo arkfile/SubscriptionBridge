@@ -7,27 +7,50 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: bridge
-          POSTGRES_PASSWORD: bridge
-          POSTGRES_DB: bridge_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     env:
-      BRIDGE_TEST_DATABASE_URL: postgres://bridge:bridge@localhost:5432/bridge_test?sslmode=disable
+      BRIDGE_TEST_RQLITE_URL: http://127.0.0.1:14001
+      BRIDGE_TEST_RQLITE_USERNAME: bridge-ci
+      BRIDGE_TEST_RQLITE_PASSWORD: ci-rqlite-password
+      RQLITE_VERSION: "10.8.1"
+      RQLITE_EXPECTED_COMMIT: bd9f40e0d939236530cced7d6fa533e27c10cfdf
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with:
           go-version: "1.27.5"
+      - name: Start pinned rqlite
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/rqlite.tar.gz "https://github.com/rqlite/rqlite/releases/download/v${RQLITE_VERSION}/rqlite-v${RQLITE_VERSION}-linux-amd64.tar.gz"
+          tar -C /tmp -xzf /tmp/rqlite.tar.gz
+          sudo install -m 755 /tmp/rqlite-v${RQLITE_VERSION}-linux-amd64/rqlited /usr/local/bin/rqlited
+          mkdir -p /tmp/rqlite-data
+          cat > /tmp/rqlite-auth.json <<EOF
+          [{"username":"${BRIDGE_TEST_RQLITE_USERNAME}","password":"${BRIDGE_TEST_RQLITE_PASSWORD}","perms":["all"]}]
+          EOF
+          rqlited -fk -auth /tmp/rqlite-auth.json -http-addr 127.0.0.1:14001 -raft-addr 127.0.0.1:14002 /tmp/rqlite-data >/tmp/rqlited.log 2>&1 &
+          umask 077
+          cat > /tmp/rqlite-curl.cfg <<EOF
+          user = "${BRIDGE_TEST_RQLITE_USERNAME}:${BRIDGE_TEST_RQLITE_PASSWORD}"
+          url = "http://127.0.0.1:14001/readyz"
+          silent
+          fail
+          EOF
+          for i in $(seq 1 40); do
+            if curl --config /tmp/rqlite-curl.cfg >/dev/null; then
+              exit 0
+            fi
+            sleep 0.5
+          done
+          cat /tmp/rqlited.log
+          exit 1
+      - name: Forbidden database APIs
+        run: |
+          set -euo pipefail
+          if grep -R --include='*.go' --exclude='*_test.go' -nE 'gorqlite/stdlib|db\.Begin\(|jackc/pgx|FOR UPDATE|SKIP LOCKED|postgres://' --exclude-dir=docs .; then
+            echo "forbidden PostgreSQL or interactive-transaction API found"
+            exit 1
+          fi
       - run: go test ./...
       - run: go test -race ./...
       - run: go vet ./...

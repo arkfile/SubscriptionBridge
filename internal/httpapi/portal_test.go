@@ -60,7 +60,7 @@ func TestAdyenPortalDropinChrome(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ref, shopper string
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err

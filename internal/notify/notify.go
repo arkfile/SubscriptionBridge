@@ -61,7 +61,7 @@ func (n *Notifier) client() *http.Client {
 // RunOnce claims one due outbound event, posts the stored bytes, and records the outcome.
 func (n *Notifier) RunOnce(ctx context.Context) error {
 	var ev store.OutboundEvent
-	err := n.Store.InTx(ctx, func(tx store.Tx) error {
+	err := n.Store.Apply(ctx, func(tx store.Tx) error {
 		lease := n.Lease
 		if lease == 0 {
 			lease = 2 * time.Minute
@@ -95,14 +95,14 @@ func (n *Notifier) RunOnce(ctx context.Context) error {
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode <= 299:
 		n.clearAlertState(ev.EventID)
-		return n.Store.InTx(ctx, func(tx store.Tx) error {
+		return n.Store.Apply(ctx, func(tx store.Tx) error {
 			return tx.CompleteOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, tx.Now())
 		})
 	case resp.StatusCode == 408 || resp.StatusCode == 425 || resp.StatusCode == 429 || resp.StatusCode >= 500:
 		return n.retry(ctx, ev, statusClass(resp.StatusCode))
 	case resp.StatusCode >= 400 && resp.StatusCode <= 499:
 		n.clearAlertState(ev.EventID)
-		return n.Store.InTx(ctx, func(tx store.Tx) error {
+		return n.Store.Apply(ctx, func(tx store.Tx) error {
 			return tx.DeadLetterOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, tx.Now(), statusClass(resp.StatusCode))
 		})
 	default:
@@ -119,7 +119,7 @@ func (n *Notifier) retry(ctx context.Context, ev store.OutboundEvent, class stri
 		nextFn = NextAttempt
 	}
 	next := nextFn(ev.AttemptCount, now)
-	return n.Store.InTx(ctx, func(tx store.Tx) error {
+	return n.Store.Apply(ctx, func(tx store.Tx) error {
 		err := tx.RetryOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, next, class)
 		if errors.Is(err, store.ErrNotOwned) {
 			return nil

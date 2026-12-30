@@ -72,7 +72,7 @@ func (s *Scheduler) Loop(ctx context.Context, interval time.Duration) {
 // runExpire claims a due expire action and transitions the subscription to expired.
 func (s *Scheduler) runExpire(ctx context.Context) error {
 	now := s.now()
-	return s.Store.InTx(ctx, func(tx store.Tx) error {
+	return s.Store.Apply(ctx, func(tx store.Tx) error {
 		action, err := tx.ClaimDueAction(now, s.lease(), "pending", protocol.ActionExpire)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil
@@ -80,7 +80,7 @@ func (s *Scheduler) runExpire(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		sub, err := tx.GetSubscriptionForUpdate(action.SubscriptionRef)
+		sub, err := tx.GetSubscription(action.SubscriptionRef)
 		if err != nil {
 			return err
 		}
@@ -99,9 +99,9 @@ func (s *Scheduler) runExpire(ctx context.Context) error {
 func (s *Scheduler) runRenew(ctx context.Context) error {
 	var action store.ScheduledAction
 	var attempt store.ChargeAttempt
-	err := s.Store.InTx(ctx, func(tx store.Tx) error {
+	err := s.Store.Apply(ctx, func(tx store.Tx) error {
 		var err error
-		action, err = tx.LockDueAction(tx.Now(), "pending", protocol.ActionRenew)
+		action, err = tx.ClaimDueAction(tx.Now(), s.lease(), "pending", protocol.ActionRenew)
 		if err != nil {
 			return err
 		}
@@ -123,9 +123,9 @@ func (s *Scheduler) runUncertain(ctx context.Context) error {
 	var action store.ScheduledAction
 	var attempt store.ChargeAttempt
 	terminal := false
-	err := s.Store.InTx(ctx, func(tx store.Tx) error {
+	err := s.Store.Apply(ctx, func(tx store.Tx) error {
 		var err error
-		action, err = tx.LockDueAction(now, "uncertain", protocol.ActionRenew)
+		action, err = tx.ClaimDueAction(now, s.lease(), "uncertain", protocol.ActionRenew)
 		if err != nil {
 			return err
 		}
@@ -154,7 +154,7 @@ func (s *Scheduler) runUncertain(ctx context.Context) error {
 			if err := tx.ForceFinishAction(action.ActionID, "manual_review", nil, store.StrPtr("resolution_deadline")); err != nil {
 				return err
 			}
-			sub, err := tx.GetSubscriptionForUpdate(action.SubscriptionRef)
+			sub, err := tx.GetSubscription(action.SubscriptionRef)
 			if err != nil {
 				return err
 			}
@@ -174,7 +174,7 @@ func (s *Scheduler) runUncertain(ctx context.Context) error {
 
 // ensurePrepared returns the open attempt for an action or inserts the next prepared row.
 func (s *Scheduler) ensurePrepared(tx store.Tx, action store.ScheduledAction) (store.ChargeAttempt, error) {
-	sub, err := tx.GetSubscriptionForUpdate(action.SubscriptionRef)
+	sub, err := tx.GetSubscription(action.SubscriptionRef)
 	if err != nil {
 		return store.ChargeAttempt{}, err
 	}
@@ -282,15 +282,21 @@ func (s *Scheduler) submit(ctx context.Context, action store.ScheduledAction, at
 	if s.Config.AdyenResolutionDeadline <= 0 {
 		deadline = now.Add(144 * time.Hour)
 	}
-	err := s.Store.InTx(ctx, func(tx store.Tx) error {
-		claimed, err := tx.ClaimAction(action.ActionID, now, s.lease())
-		if err != nil {
-			return err
+	err := s.Store.Apply(ctx, func(tx store.Tx) error {
+		if action.Status != "running" || action.ClaimToken == nil {
+			claimed, err := tx.ClaimAction(action.ActionID, now, s.lease())
+			if err != nil {
+				return err
+			}
+			action = claimed
 		}
-		action = claimed
 		if action.ClaimToken == nil {
 			return store.ErrNotOwned
 		}
+		if err := tx.ExpectActionFence(action.ActionID, *action.ClaimToken, action.FencingToken); err != nil {
+			return err
+		}
+		var err error
 		action, attempt, err = tx.ClaimAttemptWithAction(action.ActionID, attempt.AttemptID, *action.ClaimToken, action.FencingToken, now, s.lease(), deadline)
 		return err
 	})
@@ -341,7 +347,7 @@ func (s *Scheduler) submit(ctx context.Context, action store.ScheduledAction, at
 		claim = *action.ClaimToken
 	}
 	fence := action.FencingToken
-	return s.Store.InTx(ctx, func(tx store.Tx) error {
+	return s.Store.Apply(ctx, func(tx store.Tx) error {
 		cur, err := tx.GetAttempt(attempt.AttemptID)
 		if err != nil {
 			return err
@@ -373,7 +379,7 @@ func (s *Scheduler) submit(ctx context.Context, action store.ScheduledAction, at
 			if err := tx.UpdateAttempt(cur); err != nil {
 				return err
 			}
-			sub, err := tx.GetSubscriptionForUpdate(action.SubscriptionRef)
+			sub, err := tx.GetSubscription(action.SubscriptionRef)
 			if err != nil {
 				return err
 			}
@@ -404,7 +410,7 @@ func (s *Scheduler) submit(ctx context.Context, action store.ScheduledAction, at
 		if err := tx.UpdateAttempt(cur); err != nil {
 			return err
 		}
-		sub, err := tx.GetSubscriptionForUpdate(action.SubscriptionRef)
+		sub, err := tx.GetSubscription(action.SubscriptionRef)
 		if err != nil {
 			return err
 		}

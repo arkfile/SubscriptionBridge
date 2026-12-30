@@ -86,8 +86,8 @@ func (e *Engine) StartCheckout(ctx context.Context, token string) (StartResult, 
 	}
 	var existing store.Checkout
 	var found bool
-	err = e.Store.InTx(ctx, func(tx store.Tx) error {
-		c, err := tx.GetCheckoutForUpdate(claims.CheckoutID)
+	err = e.Store.Apply(ctx, func(tx store.Tx) error {
+		c, err := tx.GetCheckout(claims.CheckoutID)
 		if errors.Is(err, store.ErrNotFound) {
 			expires := time.Unix(claims.Exp, 0).UTC().Add(protocol.ClockSkew)
 			row := store.Checkout{
@@ -159,8 +159,8 @@ func (e *Engine) StartCheckout(ctx context.Context, token string) (StartResult, 
 	if res.RedirectURL == "" {
 		return StartResult{}, fmt.Errorf("provider checkout url missing")
 	}
-	err = e.Store.InTx(ctx, func(tx store.Tx) error {
-		c, err := tx.GetCheckoutForUpdate(claims.CheckoutID)
+	err = e.Store.Apply(ctx, func(tx store.Tx) error {
+		c, err := tx.GetCheckout(claims.CheckoutID)
 		if err != nil {
 			return err
 		}
@@ -206,7 +206,7 @@ func (e *Engine) checkoutRequest(c store.Checkout, plan config.Plan, family stri
 // loadCheckout reads a checkout outside a long-held lock.
 func (e *Engine) loadCheckout(ctx context.Context, id string) (store.Checkout, error) {
 	var c store.Checkout
-	err := e.Store.InTx(ctx, func(tx store.Tx) error {
+	err := e.Store.Apply(ctx, func(tx store.Tx) error {
 		var err error
 		c, err = tx.GetCheckout(id)
 		return err
@@ -220,7 +220,7 @@ func (e *Engine) Snapshot(ctx context.Context, ref string) (protocol.Snapshot, e
 		return protocol.Snapshot{}, err
 	}
 	var sub store.Subscription
-	err := e.Store.InTx(ctx, func(tx store.Tx) error {
+	err := e.Store.Apply(ctx, func(tx store.Tx) error {
 		var err error
 		sub, err = tx.GetSubscription(ref)
 		return err
@@ -261,8 +261,13 @@ func (e *Engine) commitChange(tx store.Tx, current, next store.Subscription, eve
 		if err := tx.InsertSubscription(next); err != nil {
 			return err
 		}
-	} else if err := tx.UpdateSubscription(next); err != nil {
-		return err
+	} else {
+		if err := tx.ExpectSubscriptionVersion(current.SubscriptionRef, current.StateVersion); err != nil {
+			return err
+		}
+		if err := tx.UpdateSubscription(next); err != nil {
+			return err
+		}
 	}
 	now := tx.Now()
 	ev := store.OutboundEvent{
@@ -405,7 +410,7 @@ func (e *Engine) processNormalized(ctx context.Context, ad adapters.ProcessorAda
 		row.SensitiveKeyVersion = &ver
 	}
 	var stored store.ProcessorEvent
-	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
+	if err := e.Store.Apply(ctx, func(tx store.Tx) error {
 		inserted, err := tx.InsertProcessorEvent(row)
 		if err != nil {
 			return err
@@ -437,7 +442,7 @@ func (e *Engine) processNormalized(ctx context.Context, ad adapters.ProcessorAda
 func (e *Engine) finishNormalized(ctx context.Context, ad adapters.ProcessorAdapter, ev adapters.NormalizedEvent, now time.Time) error {
 	processingKey := processingKeyFor(ev)
 	var lease store.ProcessingLease
-	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
+	if err := e.Store.Apply(ctx, func(tx store.Tx) error {
 		var err error
 		_, lease, err = tx.ClaimProcessorEvent(ev.ProcessorFamily, ev.ProcessorEventID, processingKey, now, 2*time.Minute)
 		return err
@@ -447,7 +452,7 @@ func (e *Engine) finishNormalized(ctx context.Context, ad adapters.ProcessorAdap
 	state, err := e.observeProvider(ctx, ad, ev)
 	if err != nil {
 		e.logger().Info("provider_observe_failed", "family", ev.ProcessorFamily)
-		_ = e.Store.InTx(ctx, func(tx store.Tx) error {
+		_ = e.Store.Apply(ctx, func(tx store.Tx) error {
 			cur, getErr := tx.GetProcessorEvent(ev.ProcessorFamily, ev.ProcessorEventID)
 			if getErr != nil {
 				return getErr
@@ -462,7 +467,7 @@ func (e *Engine) finishNormalized(ctx context.Context, ad adapters.ProcessorAdap
 		})
 		return err
 	}
-	return e.Store.InTx(ctx, func(tx store.Tx) error {
+	return e.Store.Apply(ctx, func(tx store.Tx) error {
 		cur, err := tx.GetProcessorEvent(ev.ProcessorFamily, ev.ProcessorEventID)
 		if err != nil {
 			return err
@@ -508,7 +513,7 @@ func (e *Engine) finishNormalized(ctx context.Context, ad adapters.ProcessorAdap
 func (e *Engine) ReclaimProcessorEvents(ctx context.Context) error {
 	now := e.now()
 	var due []store.ProcessorEvent
-	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
+	if err := e.Store.Apply(ctx, func(tx store.Tx) error {
 		var err error
 		due, err = tx.ListDueProcessorEvents(now, 32)
 		return err
@@ -626,7 +631,7 @@ func (e *Engine) applyStripe(tx store.Tx, ev adapters.NormalizedEvent, state *ad
 		if checkoutID == "" {
 			return nil, nil
 		}
-		co, err := tx.GetCheckoutForUpdate(checkoutID)
+		co, err := tx.GetCheckout(checkoutID)
 		if err != nil {
 			return nil, err
 		}
@@ -690,7 +695,7 @@ func (e *Engine) applyAdyenInitial(tx store.Tx, ev adapters.NormalizedEvent, now
 	if !success || checkoutID == "" {
 		return nil, nil
 	}
-	co, err := tx.GetCheckoutForUpdate(checkoutID)
+	co, err := tx.GetCheckout(checkoutID)
 	if err != nil {
 		return nil, err
 	}
@@ -743,7 +748,7 @@ func (e *Engine) replaceStoredPaymentMethod(tx store.Tx, ref string, ev adapters
 	if len(ev.SensitivePlain) == 0 {
 		return &ref, nil
 	}
-	sub, err := tx.GetSubscriptionForUpdate(ref)
+	sub, err := tx.GetSubscription(ref)
 	if err != nil {
 		return nil, err
 	}
@@ -757,6 +762,9 @@ func (e *Engine) replaceStoredPaymentMethod(tx store.Tx, ref string, ev adapters
 	sub.AutomaticChargingBlocked = false
 	sub.ChargingBlockReason = nil
 	sub.UpdatedAt = now
+	if err := tx.ExpectSubscriptionVersion(sub.SubscriptionRef, sub.StateVersion); err != nil {
+		return nil, err
+	}
 	if err := tx.UpdateSubscription(sub); err != nil {
 		return nil, err
 	}
@@ -812,7 +820,7 @@ func (e *Engine) applyAdyenRenewal(tx store.Tx, ev adapters.NormalizedEvent, now
 	if payID != "" {
 		att.ProcessorPaymentID = store.StrPtr(payID)
 	}
-	sub, err := tx.GetSubscriptionForUpdate(att.SubscriptionRef)
+	sub, err := tx.GetSubscription(att.SubscriptionRef)
 	if err != nil {
 		return nil, err
 	}
@@ -942,7 +950,7 @@ func (e *Engine) applyAdyenContract(tx store.Tx, ev adapters.NormalizedEvent, no
 func (e *Engine) CancelAtPeriodEnd(ctx context.Context, ref string) error {
 	now := e.now()
 	var family, processorSub string
-	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
+	if err := e.Store.Apply(ctx, func(tx store.Tx) error {
 		sub, err := tx.GetSubscription(ref)
 		if err != nil {
 			return err
@@ -967,8 +975,8 @@ func (e *Engine) CancelAtPeriodEnd(ctx context.Context, ref string) error {
 			return err
 		}
 	}
-	return e.Store.InTx(ctx, func(tx store.Tx) error {
-		sub, err := tx.GetSubscriptionForUpdate(ref)
+	return e.Store.Apply(ctx, func(tx store.Tx) error {
+		sub, err := tx.GetSubscription(ref)
 		if err != nil {
 			return err
 		}
@@ -992,7 +1000,7 @@ func (e *Engine) ResolveAttempt(ctx context.Context, attemptID, outcome, reason,
 	if actor == "" {
 		actor = "cli"
 	}
-	return e.Store.InTx(ctx, func(tx store.Tx) error {
+	return e.Store.Apply(ctx, func(tx store.Tx) error {
 		att, err := tx.GetAttempt(attemptID)
 		if err != nil {
 			return err
@@ -1000,7 +1008,7 @@ func (e *Engine) ResolveAttempt(ctx context.Context, attemptID, outcome, reason,
 		if att.Status != "uncertain" && att.Status != "manual_review" {
 			return fmt.Errorf("attempt is %s", att.Status)
 		}
-		sub, err := tx.GetSubscriptionForUpdate(att.SubscriptionRef)
+		sub, err := tx.GetSubscription(att.SubscriptionRef)
 		if err != nil {
 			return err
 		}
@@ -1046,6 +1054,9 @@ func (e *Engine) ResolveAttempt(ctx context.Context, attemptID, outcome, reason,
 				return err
 			}
 			if dec.Noop {
+				if err := tx.ExpectSubscriptionVersion(sub.SubscriptionRef, sub.StateVersion); err != nil {
+					return err
+				}
 				return tx.UpdateSubscription(sub)
 			}
 			return e.commitChange(tx, sub, dec.Next, dec.EventType)
@@ -1095,7 +1106,7 @@ func (e *Engine) ReplayLatest(ctx context.Context, ref, reason, actor string) er
 	if actor == "" {
 		actor = "mock"
 	}
-	return e.Store.InTx(ctx, func(tx store.Tx) error {
+	return e.Store.Apply(ctx, func(tx store.Tx) error {
 		ev, err := tx.LatestOutbound(ref)
 		if err != nil {
 			return err
@@ -1111,7 +1122,7 @@ func (e *Engine) ReplayLatest(ctx context.Context, ref, reason, actor string) er
 func (e *Engine) ExpireNow(ctx context.Context, ref string) error {
 	now := e.now()
 	var family, processorSub string
-	if err := e.Store.InTx(ctx, func(tx store.Tx) error {
+	if err := e.Store.Apply(ctx, func(tx store.Tx) error {
 		sub, err := tx.GetSubscription(ref)
 		if err != nil {
 			return err
@@ -1133,8 +1144,8 @@ func (e *Engine) ExpireNow(ctx context.Context, ref string) error {
 			return err
 		}
 	}
-	return e.Store.InTx(ctx, func(tx store.Tx) error {
-		sub, err := tx.GetSubscriptionForUpdate(ref)
+	return e.Store.Apply(ctx, func(tx store.Tx) error {
+		sub, err := tx.GetSubscription(ref)
 		if err != nil {
 			return err
 		}
@@ -1190,6 +1201,9 @@ func (e *Engine) BlockAutomaticCharging(tx store.Tx, sub store.Subscription, rea
 			sub = dec.Next
 		}
 	}
+	if err := tx.ExpectSubscriptionVersion(sub.SubscriptionRef, sub.StateVersion); err != nil {
+		return err
+	}
 	sub.AutomaticChargingBlocked = true
 	sub.ChargingBlockReason = store.StrPtr(reason)
 	return tx.UpdateSubscription(sub)
@@ -1198,8 +1212,8 @@ func (e *Engine) BlockAutomaticCharging(tx store.Tx, sub store.Subscription, rea
 // ActivateCheckout is the mock/dev path that activates without a provider webhook.
 func (e *Engine) ActivateCheckout(ctx context.Context, checkoutID string) error {
 	now := e.now()
-	return e.Store.InTx(ctx, func(tx store.Tx) error {
-		co, err := tx.GetCheckoutForUpdate(checkoutID)
+	return e.Store.Apply(ctx, func(tx store.Tx) error {
+		co, err := tx.GetCheckout(checkoutID)
 		if err != nil {
 			return err
 		}
@@ -1222,7 +1236,7 @@ func (e *Engine) ActivateCheckout(ctx context.Context, checkoutID string) error 
 
 // SweepCheckouts expires pending checkouts whose TTL has elapsed.
 func (e *Engine) SweepCheckouts(ctx context.Context) error {
-	return e.Store.InTx(ctx, func(tx store.Tx) error {
+	return e.Store.Apply(ctx, func(tx store.Tx) error {
 		_, err := tx.ExpireDueCheckouts(tx.Now())
 		return err
 	})

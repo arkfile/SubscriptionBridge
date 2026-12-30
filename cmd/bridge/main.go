@@ -10,19 +10,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/arkfile/SubscriptionBridge/internal/adapters"
-	adyenadapter "github.com/arkfile/SubscriptionBridge/internal/adapters/adyen"
-	stripeadapter "github.com/arkfile/SubscriptionBridge/internal/adapters/stripe"
 	"github.com/arkfile/SubscriptionBridge/internal/config"
 	"github.com/arkfile/SubscriptionBridge/internal/engine"
 	"github.com/arkfile/SubscriptionBridge/internal/envelope"
 	"github.com/arkfile/SubscriptionBridge/internal/hmac"
 	"github.com/arkfile/SubscriptionBridge/internal/httpapi"
 	"github.com/arkfile/SubscriptionBridge/internal/notify"
+	"github.com/arkfile/SubscriptionBridge/internal/processors"
 	"github.com/arkfile/SubscriptionBridge/internal/protocol"
 	"github.com/arkfile/SubscriptionBridge/internal/scheduler"
 	"github.com/arkfile/SubscriptionBridge/internal/store"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // main loads config, checks schema, and runs HTTP, notifier, and scheduler loops.
@@ -43,24 +40,17 @@ func main() {
 		os.Exit(1)
 	}
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	db, err := store.OpenRQLite(cfg.RqliteURL, cfg.RqliteUsername, cfg.RqlitePassword, nil)
 	if err != nil {
-		log.Error("database", "err", "pool_init_failed")
+		log.Error("database", "err", "rqlite_open_failed")
 		os.Exit(1)
 	}
-	defer pool.Close()
-	if err := store.CheckSchema(ctx, pool); err != nil {
+	defer db.Close()
+	if err := store.CheckSchema(ctx, db); err != nil {
 		log.Error("schema", "err", err.Error())
 		os.Exit(1)
 	}
-	db := store.NewPostgres(pool, nil)
-	ads := map[string]adapters.ProcessorAdapter{}
-	if cfg.StripeSecretKey != "" {
-		ads[protocol.ProcessorStripe] = stripeadapter.New(cfg.StripeSecretKey, cfg.StripeWebhookSecret)
-	}
-	if cfg.AdyenAPIKey != "" {
-		ads[protocol.ProcessorAdyen] = adyenadapter.New(cfg.AdyenAPIKey, cfg.AdyenHMACKey, cfg.AdyenEnvironment, cfg.AdyenLivePrefix)
-	}
+	ads := processors.Load(cfg)
 	var box *envelope.Box
 	if cfg.AdyenDataEncryptionKey != "" {
 		box, err = envelope.New(cfg.AdyenDataEncryptionKey)
@@ -141,7 +131,7 @@ func main() {
 	}
 
 	// Wait for background notifier, scheduler, and sweeper ticks to finish committing
-	// before defer pool.Close() closes the PostgreSQL pool.
+	// before defer db.Close() closes the rqlite connection.
 	wg.Wait()
 	if serveErr != nil {
 		os.Exit(1)

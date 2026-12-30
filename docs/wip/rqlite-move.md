@@ -1,6 +1,6 @@
 # Move Subscription Bridge from PostgreSQL to rqlite
 
-Status: Draft plan.
+Status: Implemented. Production, CLI, CI, and database-behavior tests use dedicated rqlite.
 
 This plan replaces PostgreSQL with a dedicated rqlite cluster owned by Subscription Bridge. The bridge does not share Arkfile's rqlite cluster, credentials, data directory, or systemd unit.
 

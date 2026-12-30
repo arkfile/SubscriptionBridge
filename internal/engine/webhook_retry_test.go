@@ -41,7 +41,7 @@ func TestWebhookRetryCompletesAfterObserveFailure(t *testing.T) {
 	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorStripe, nil, body); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -77,7 +77,7 @@ func TestCheckoutExpirySweeper(t *testing.T) {
 	if _, err := eng.StartCheckout(context.Background(), fx.StartToken.Token); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -92,7 +92,7 @@ func TestCheckoutExpirySweeper(t *testing.T) {
 	if err := eng.SweepCheckouts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -125,7 +125,7 @@ func TestStripeActivationFromSubscriptionMetadata(t *testing.T) {
 	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorStripe, nil, body); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -163,7 +163,7 @@ func TestDelayedAdyenWebhookActivatesPaidCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	var expires time.Time
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -180,7 +180,7 @@ func TestDelayedAdyenWebhookActivatesPaidCheckout(t *testing.T) {
 	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorAdyen, nil, body); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -218,7 +218,7 @@ func TestLateAdyenPaymentAfterExpiryDoesNotActivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	var expires time.Time
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -235,7 +235,7 @@ func TestLateAdyenPaymentAfterExpiryDoesNotActivate(t *testing.T) {
 	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorAdyen, nil, body); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -262,7 +262,7 @@ func TestDelayedStripeWebhookActivatesPaidCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	var expires time.Time
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -285,7 +285,7 @@ func TestDelayedStripeWebhookActivatesPaidCheckout(t *testing.T) {
 	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorStripe, nil, body); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -305,7 +305,7 @@ func TestStripeCheckoutCompletionRefusedAfterExpiryDoesNotMarkProcessed(t *testi
 		t.Fatal(err)
 	}
 	var expires time.Time
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err
@@ -328,7 +328,7 @@ func TestStripeCheckoutCompletionRefusedAfterExpiryDoesNotMarkProcessed(t *testi
 	if err := eng.IngestAndProcess(context.Background(), protocol.ProcessorStripe, nil, body); err != nil {
 		t.Fatal(err)
 	}
-	_ = mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = mem.Apply(context.Background(), func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			return err

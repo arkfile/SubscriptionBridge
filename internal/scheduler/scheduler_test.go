@@ -70,7 +70,7 @@ func (h *harness) activate(t *testing.T) string {
 		t.Fatal(err)
 	}
 	var ref string
-	_ = h.mem.InTx(ctx, func(tx store.Tx) error {
+	_ = h.mem.Apply(ctx, func(tx store.Tx) error {
 		c, err := tx.GetCheckout("subchk_7f3a9c2e")
 		if err != nil {
 			t.Fatal(err)
@@ -86,7 +86,7 @@ func (h *harness) activate(t *testing.T) string {
 func (h *harness) sub(t *testing.T, ref string) store.Subscription {
 	t.Helper()
 	var sub store.Subscription
-	_ = h.mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = h.mem.Apply(context.Background(), func(tx store.Tx) error {
 		var err error
 		sub, err = tx.GetSubscription(ref)
 		return err
@@ -98,7 +98,7 @@ func (h *harness) sub(t *testing.T, ref string) store.Subscription {
 func (h *harness) attempts(t *testing.T) []store.ChargeAttempt {
 	t.Helper()
 	var out []store.ChargeAttempt
-	_ = h.mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = h.mem.Apply(context.Background(), func(tx store.Tx) error {
 		var err error
 		out, err = tx.ListAttempts(nil, 50)
 		return err
@@ -187,7 +187,7 @@ func TestStaleWorkerCannotFinishAction(t *testing.T) {
 	_ = h.activate(t)
 	ctx := context.Background()
 	var first store.ScheduledAction
-	err := h.mem.InTx(ctx, func(tx store.Tx) error {
+	err := h.mem.Apply(ctx, func(tx store.Tx) error {
 		var err error
 		first, err = tx.ClaimDueAction(h.clock, time.Minute, "pending", protocol.ActionRenew)
 		return err
@@ -197,7 +197,7 @@ func TestStaleWorkerCannotFinishAction(t *testing.T) {
 	}
 	h.clock = h.clock.Add(2 * time.Minute)
 	var second store.ScheduledAction
-	err = h.mem.InTx(ctx, func(tx store.Tx) error {
+	err = h.mem.Apply(ctx, func(tx store.Tx) error {
 		var err error
 		second, err = tx.ClaimAction(first.ActionID, h.clock, time.Minute)
 		return err
@@ -208,7 +208,7 @@ func TestStaleWorkerCannotFinishAction(t *testing.T) {
 	if second.FencingToken <= first.FencingToken {
 		t.Fatalf("fence %d %d", first.FencingToken, second.FencingToken)
 	}
-	err = h.mem.InTx(ctx, func(tx store.Tx) error {
+	err = h.mem.Apply(ctx, func(tx store.Tx) error {
 		return tx.FinishAction(first.ActionID, *first.ClaimToken, first.FencingToken, "completed", nil, nil)
 	})
 	if !errors.Is(err, store.ErrNotOwned) {
@@ -229,7 +229,7 @@ func TestRefusalCreatesPastDueAndReschedules(t *testing.T) {
 		t.Fatalf("sub %+v", sub)
 	}
 	var pending bool
-	_ = h.mem.InTx(context.Background(), func(tx store.Tx) error {
+	_ = h.mem.Apply(context.Background(), func(tx store.Tx) error {
 		acts, err := tx.ListActions(20)
 		for _, a := range acts {
 			if a.SubscriptionRef == ref && a.ActionType == protocol.ActionRenew && a.Status == "pending" {

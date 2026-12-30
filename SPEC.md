@@ -41,7 +41,7 @@ The bridge is **not** a general billing platform: no one-off payments, no multi-
 ```
 Browser ──► TLS proxy ──► Subscription Bridge ──► Processor API
                               │
-                              ├──► Postgres (checkouts, subscriptions, outbound events)
+                              ├──► dedicated rqlite (checkouts, subscriptions, outbound events)
                               │
                               └──► HMAC POST ──► Consumer /api/webhooks/subscription-bridge
 
@@ -231,7 +231,7 @@ Allowed bridge callback pairs are exact: `subscription.activated` with `active` 
 - Consumer deduplicates on `event_id` (insert into `subscription_events` with UNIQUE).
 - Consumer applies a callback only when `state_version` is greater than its stored version. It records lower/equal versions as `ignored_stale` and returns 2xx.
 
-Ordinary callback and snapshot JSON object key order is not protocol-canonical. Producers may serialize fields in any order, and receivers accept any order while rejecting missing, duplicate, or unknown fields. For a callback, the first serialization committed as `payload_body` becomes authoritative: the notifier signs and sends those exact immutable bytes on every attempt and never reconstructs them from JSONB. Any 2xx marks delivery complete. Network failures, 408, 425, 429, and 5xx retry with full jitter over 1 minute, 5 minutes, 15 minutes, 1 hour, then a 6-hour cap. Other 4xx responses transition to `dead_lettered` because they indicate a protocol/configuration defect. Attempts continue while state is `pending` until delivery or audited operator abandonment. Alert after 1 hour and again after 24 hours. Concurrent notifiers claim rows using leases and `FOR UPDATE SKIP LOCKED`.
+Ordinary callback and snapshot JSON object key order is not protocol-canonical. Producers may serialize fields in any order, and receivers accept any order while rejecting missing, duplicate, or unknown fields. For a callback, the first serialization committed as `payload_body` becomes authoritative: the notifier signs and sends those exact immutable bytes on every attempt and never reconstructs them from JSON text. Any 2xx marks delivery complete. Network failures, 408, 425, 429, and 5xx retry with full jitter over 1 minute, 5 minutes, 15 minutes, 1 hour, then a 6-hour cap. Other 4xx responses transition to `dead_lettered` because they indicate a protocol/configuration defect. Attempts continue while state is `pending` until delivery or audited operator abandonment. Alert after 1 hour and again after 24 hours. Concurrent notifiers claim rows using atomic lease updates and fencing tokens.
 
 `event_id`, `checkout_id`, and `subscription_ref` are opaque values with the `evt_`, `subchk_`, and `sub_` prefixes respectively. In every token, callback, snapshot, URL path, and operator input, each is at most 160 ASCII characters in total and has a non-empty suffix containing only ASCII letters, digits, `_`, or `-`; equivalently, validate the exact prefix followed by `[A-Za-z0-9_-]+` and the total length bound. Every callback and snapshot `plan_id` obeys the same valid-UTF-8, trimmed-nonempty, 128-byte rule as the start token. Every shown callback field is required; no other field is permitted. `processor_family` is intentionally absent because consumer behavior must be provider-neutral. Timestamps use second-precision UTC RFC3339 with `Z`; period end must be after start. `state_changed_at` is the time at which the canonical state represented by `state_version` was committed, never callback-send or retrieval time. The receiver must reject unknown or duplicate fields, unknown event/status values, malformed identifiers, unordered periods, and incompatible event/status pairs.
 
@@ -342,7 +342,7 @@ pending ──(provider expiry/abandonment)────► expired
 pending ──(browser cancellation)───────────► canceled
 ```
 
-At first acceptance, set `expires_at` to token `exp + 300s` as the maximum `creating` deadline. When the provider returns a live session, configure that provider session to expire one hour after creation (never less than 30 minutes and never more than 24 hours) and atomically replace `expires_at` with the same instant before redirecting. A sweeper expires `creating` or `pending` rows at that deadline under a row lock. Provider completion and expiry racing at the boundary serialize on the checkout row; an authenticated authoritative completion already accepted by the provider wins only if the provider reports it effective no later than the configured session expiry. Stripe uses the authoritative subscription `current_period_start`. Adyen uses the notification `eventDate` stored as `provider_occurred_at`. Receipt time must not decide that race: a delayed webhook for a payment accepted before `expires_at` still activates. If a successful processor completion is refused because it was not effective before session expiry, the provider event must not be marked `processed`. Transition it to `manual_review` so an operator can see a charged but unactivated checkout.
+At first acceptance, set `expires_at` to token `exp + 300s` as the maximum `creating` deadline. When the provider returns a live session, configure that provider session to expire one hour after creation (never less than 30 minutes and never more than 24 hours) and atomically replace `expires_at` with the same instant before redirecting. A sweeper expires `creating` or `pending` rows at that deadline in one asserted write request. Provider completion and expiry racing at the boundary serialize through asserted checkout writes; an authenticated authoritative completion already accepted by the provider wins only if the provider reports it effective no later than the configured session expiry. Stripe uses the authoritative subscription `current_period_start`. Adyen uses the notification `eventDate` stored as `provider_occurred_at`. Receipt time must not decide that race: a delayed webhook for a payment accepted before `expires_at` still activates. If a successful processor completion is refused because it was not effective before session expiry, the provider event must not be marked `processed`. Transition it to `manual_review` so an operator can see a charged but unactivated checkout.
 
 ### 7.2 Subscription (`sb_subscriptions.status`)
 
@@ -391,7 +391,7 @@ action_key = "act_" + lowercase_hex(
 
 The unique `action_key` makes creation idempotent. One renewal action represents one target billing period and may own multiple sequential charge attempts during dunning; it is not replaced after each refusal. Before network work, a short preparation transaction locks a due pending renewal action and inserts exactly one `prepared` attempt for its next `attempt_number`, containing the complete immutable request. A later claim transaction atomically sets both the action and that attempt to `running`, sets the same new random claim token on both, increments the action's `fencing_token`, copies the resulting fence to the attempt, sets their leases, and commits. Reclaiming expired ownership increments the action fence again and copies the new value.
 
-A renewal claim must join and conditionally verify `automatic_charging_blocked=false`; the same condition is rechecked at completion. A worker may complete, reschedule, or otherwise mutate an action or attempt only with a conditional update matching the action ID, `running` status, claim token, and fencing token it received on both rows. Zero affected rows means the worker lost ownership and must discard its result. This condition is mandatory even when a database row lock is also used.
+A renewal claim must join and conditionally verify `automatic_charging_blocked=false`; the same condition is rechecked at completion. A worker may complete, reschedule, or otherwise mutate an action or attempt only with a conditional update matching the action ID, `running` status, claim token, and fencing token it received on both rows. Zero affected rows means the worker lost ownership and must discard its result. This condition is mandatory even when an asserted write request is also used.
 
 An expiry action has no charge attempt. Its claim increments the action fence and completion conditionally matches the action ID, `running` state, claim token, and fence.
 
@@ -430,263 +430,24 @@ Only a definitive refusal permits the same renewal action to be rescheduled for 
 
 ---
 
-## 8. Database schema (PostgreSQL)
+## 8. Database schema (rqlite)
 
-Use managed Postgres in production. The following is the normative logical schema; migrations may factor repeated checks into domains or helper functions without weakening them.
+Use a dedicated rqlite cluster in production. Every node must start with `-fk`, authentication, and loopback binds. The normative schema is `migrations/001_init.sql`. Migrations use SQLite `STRICT` tables. Protocol timestamps are UTC RFC3339 text with `Z` at second precision. Binary columns are `BLOB`. JSON columns are `TEXT` with `json_valid`. Booleans are integers `0`/`1`. Claim tokens and UUID-shaped IDs are `TEXT`. Production code talks to rqlite only through native gorqlite linearizable reads and transactional `WriteParameterized*` requests. Do not use `gorqlite/stdlib`, `database/sql` transactions, queued writes, or interactive `BEGIN`/`COMMIT`.
 
-```sql
-CREATE DOMAIN sb_utc_second AS TIMESTAMPTZ
-    CHECK (VALUE = date_trunc('second', VALUE));
+The schema preserves:
 
-CREATE TABLE sb_checkouts (
-    checkout_id TEXT PRIMARY KEY,
-    plan_id TEXT NOT NULL CHECK (octet_length(plan_id) BETWEEN 1 AND 128),
-    normalized_return_url TEXT NOT NULL,
-    processor_family TEXT NOT NULL CHECK (processor_family IN ('stripe', 'adyen')),
-    request_fingerprint BYTEA NOT NULL CHECK (octet_length(request_fingerprint) = 32),
-    provider_idempotency_key TEXT NOT NULL UNIQUE,
-    processor_shopper_reference TEXT,
-    status TEXT NOT NULL CHECK (status IN ('creating', 'pending', 'completed', 'expired', 'canceled')),
-    subscription_ref TEXT UNIQUE,
-    processor_checkout_id TEXT,
-    expires_at sb_utc_second NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CHECK ((processor_family = 'adyen') = (processor_shopper_reference IS NOT NULL))
-);
+- Primary and foreign keys, with rqlite started `-fk`
+- Provider-event uniqueness `(processor_family, processor_event_id)`
+- `event_id` uniqueness
+- `(subscription_ref, state_version)` uniqueness
+- Charge-attempt idempotency uniqueness and `(subscription_ref, period_start, attempt_number)`
+- Status checks and outbox terminal-state checks
+- Partial unique indexes for processor subscription, shopper reference, initial payment, and charge payment IDs
+- Due-row indexes for pending outbound events, pending actions, and uncertain actions
+- Claim tokens, fencing tokens, and lease pairing checks
+- Quarantine 7-day retention and charge-attempt 6-day resolution window checks
 
-CREATE TABLE sb_subscriptions (
-    subscription_ref TEXT PRIMARY KEY,
-    checkout_id TEXT NOT NULL UNIQUE REFERENCES sb_checkouts(checkout_id),
-    plan_id TEXT NOT NULL CHECK (octet_length(plan_id) BETWEEN 1 AND 128),
-    status TEXT NOT NULL CHECK (status IN ('active', 'trialing', 'past_due', 'canceled', 'expired')),
-    state_version BIGINT NOT NULL CHECK (state_version >= 1),
-    processor_family TEXT NOT NULL CHECK (processor_family IN ('stripe', 'adyen')),
-    processor_customer_id TEXT,
-    processor_subscription_id TEXT,
-    processor_initial_payment_id TEXT,
-    processor_shopper_reference TEXT,
-    payment_method_ciphertext BYTEA,
-    payment_method_nonce BYTEA,
-    payment_method_key_version TEXT,
-    current_period_start sb_utc_second NOT NULL,
-    current_period_end sb_utc_second NOT NULL,
-    cancel_at_period_end BOOLEAN NOT NULL DEFAULT FALSE,
-    state_changed_at sb_utc_second NOT NULL,
-    past_due_since TIMESTAMPTZ,
-    canceled_at sb_utc_second,
-    automatic_charging_blocked BOOLEAN NOT NULL DEFAULT FALSE,
-    charging_block_reason TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CHECK (current_period_end > current_period_start),
-    CHECK ((status = 'canceled') = cancel_at_period_end),
-    CHECK ((processor_family = 'adyen') = (processor_shopper_reference IS NOT NULL)),
-    CHECK (NOT automatic_charging_blocked OR status = 'past_due'),
-    CHECK ((automatic_charging_blocked AND charging_block_reason IS NOT NULL)
-        OR (NOT automatic_charging_blocked AND charging_block_reason IS NULL)),
-    CHECK ((payment_method_ciphertext IS NULL AND payment_method_nonce IS NULL
-            AND payment_method_key_version IS NULL)
-        OR (payment_method_ciphertext IS NOT NULL AND payment_method_nonce IS NOT NULL
-            AND payment_method_key_version IS NOT NULL))
-);
-CREATE UNIQUE INDEX idx_sb_subscriptions_processor_sub
-    ON sb_subscriptions(processor_family, processor_subscription_id)
-    WHERE processor_subscription_id IS NOT NULL;
-CREATE UNIQUE INDEX idx_sb_subscriptions_shopper_ref
-    ON sb_subscriptions(processor_shopper_reference)
-    WHERE processor_shopper_reference IS NOT NULL;
-CREATE UNIQUE INDEX idx_sb_subscriptions_initial_payment
-    ON sb_subscriptions(processor_family, processor_initial_payment_id)
-    WHERE processor_initial_payment_id IS NOT NULL;
-
-CREATE TABLE sb_outbound_events (
-    event_id TEXT PRIMARY KEY,
-    event_type TEXT NOT NULL,
-    subscription_ref TEXT NOT NULL REFERENCES sb_subscriptions(subscription_ref),
-    checkout_id TEXT NOT NULL REFERENCES sb_checkouts(checkout_id),
-    state_version BIGINT NOT NULL,
-    payload_body BYTEA NOT NULL,
-    payload_json JSONB,
-    delivery_state TEXT NOT NULL DEFAULT 'pending'
-        CHECK (delivery_state IN ('pending', 'delivered', 'dead_lettered', 'abandoned')),
-    attempt_count INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at TIMESTAMPTZ DEFAULT NOW(),
-    delivered_at TIMESTAMPTZ,
-    dead_lettered_at TIMESTAMPTZ,
-    abandoned_at TIMESTAMPTZ,
-    last_error_class TEXT,
-    claim_token UUID,
-    fencing_token BIGINT NOT NULL DEFAULT 0,
-    lease_until TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CHECK (
-      (delivery_state = 'pending' AND next_attempt_at IS NOT NULL
-       AND delivered_at IS NULL AND dead_lettered_at IS NULL AND abandoned_at IS NULL)
-      OR (delivery_state = 'delivered' AND next_attempt_at IS NULL
-          AND delivered_at IS NOT NULL
-          AND dead_lettered_at IS NULL AND abandoned_at IS NULL)
-      OR (delivery_state = 'dead_lettered' AND next_attempt_at IS NULL
-          AND delivered_at IS NULL AND dead_lettered_at IS NOT NULL
-          AND abandoned_at IS NULL)
-      OR (delivery_state = 'abandoned' AND next_attempt_at IS NULL
-          AND delivered_at IS NULL AND dead_lettered_at IS NULL
-          AND abandoned_at IS NOT NULL)
-    ),
-    CHECK ((claim_token IS NULL) = (lease_until IS NULL)),
-    CHECK (delivery_state = 'pending' OR (claim_token IS NULL AND lease_until IS NULL))
-);
-CREATE UNIQUE INDEX idx_sb_outbound_version
-    ON sb_outbound_events(subscription_ref, state_version);
-CREATE INDEX idx_sb_outbound_due
-    ON sb_outbound_events(next_attempt_at)
-    WHERE delivery_state = 'pending';
-
-CREATE TABLE sb_processor_events (
-    processor_family TEXT NOT NULL,
-    processor_event_id TEXT NOT NULL,
-    processing_action_id UUID NOT NULL UNIQUE,
-    provider_event_type TEXT NOT NULL,
-    payload_hash BYTEA NOT NULL CHECK (octet_length(payload_hash) = 32),
-    normalized_fields JSONB NOT NULL,
-    sensitive_ciphertext BYTEA,
-    sensitive_nonce BYTEA,
-    sensitive_key_version TEXT,
-    processing_state TEXT NOT NULL DEFAULT 'pending'
-        CHECK (processing_state IN ('pending', 'running', 'processed', 'quarantined', 'manual_review')),
-    subscription_ref TEXT REFERENCES sb_subscriptions(subscription_ref),
-    received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    processed_at TIMESTAMPTZ,
-    claim_token UUID,
-    fencing_token BIGINT NOT NULL DEFAULT 0,
-    lease_until TIMESTAMPTZ,
-    last_error_class TEXT,
-    CHECK ((sensitive_ciphertext IS NULL AND sensitive_nonce IS NULL
-            AND sensitive_key_version IS NULL)
-        OR (sensitive_ciphertext IS NOT NULL AND sensitive_nonce IS NOT NULL
-            AND sensitive_key_version IS NOT NULL)),
-    CHECK ((processing_state = 'running' AND claim_token IS NOT NULL AND lease_until IS NOT NULL)
-        OR (processing_state <> 'running' AND claim_token IS NULL AND lease_until IS NULL)),
-    PRIMARY KEY (processor_family, processor_event_id)
-);
-
-CREATE TABLE sb_processing_leases (
-    processing_key TEXT PRIMARY KEY,
-    status TEXT NOT NULL CHECK (status IN ('idle', 'running')),
-    active_action_id UUID UNIQUE REFERENCES sb_processor_events(processing_action_id),
-    claim_token UUID,
-    fencing_token BIGINT NOT NULL DEFAULT 0,
-    lease_until TIMESTAMPTZ,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CHECK (
-      (status = 'running' AND active_action_id IS NOT NULL
-       AND claim_token IS NOT NULL AND lease_until IS NOT NULL)
-      OR
-      (status = 'idle' AND active_action_id IS NULL
-       AND claim_token IS NULL AND lease_until IS NULL)
-    )
-);
-
-CREATE TABLE sb_provider_event_quarantine (
-    processor_family TEXT NOT NULL,
-    processor_event_id TEXT NOT NULL,
-    ciphertext BYTEA NOT NULL,
-    nonce BYTEA NOT NULL,
-    key_version TEXT NOT NULL,
-    expires_at TIMESTAMPTZ NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CHECK (expires_at <= created_at + INTERVAL '7 days'),
-    PRIMARY KEY (processor_family, processor_event_id),
-    FOREIGN KEY (processor_family, processor_event_id)
-        REFERENCES sb_processor_events(processor_family, processor_event_id)
-        ON DELETE CASCADE
-);
-
-CREATE TABLE sb_operator_audit (
-    audit_id UUID PRIMARY KEY,
-    action TEXT NOT NULL,
-    target_type TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    actor TEXT NOT NULL,
-    reason TEXT NOT NULL,
-    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE sb_scheduled_actions (
-    action_id UUID PRIMARY KEY,
-    action_key TEXT NOT NULL UNIQUE,
-    subscription_ref TEXT NOT NULL REFERENCES sb_subscriptions(subscription_ref),
-    action_type TEXT NOT NULL CHECK (action_type IN ('renew', 'expire')),
-    target_at sb_utc_second NOT NULL,
-    due_at sb_utc_second NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'running', 'uncertain', 'completed',
-                          'canceled', 'manual_review')),
-    claim_token UUID,
-    fencing_token BIGINT NOT NULL DEFAULT 0,
-    lease_until TIMESTAMPTZ,
-    last_error_class TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CHECK ((status = 'running' AND claim_token IS NOT NULL AND lease_until IS NOT NULL)
-        OR (status <> 'running' AND claim_token IS NULL AND lease_until IS NULL))
-);
-CREATE INDEX idx_sb_scheduled_actions_due
-    ON sb_scheduled_actions(due_at)
-    WHERE status = 'pending';
-CREATE INDEX idx_sb_scheduled_actions_uncertain
-    ON sb_scheduled_actions(due_at)
-    WHERE status = 'uncertain';
-
-CREATE TABLE sb_charge_attempts (
-    attempt_id UUID PRIMARY KEY,
-    action_id UUID NOT NULL REFERENCES sb_scheduled_actions(action_id),
-    subscription_ref TEXT NOT NULL REFERENCES sb_subscriptions(subscription_ref),
-    period_start sb_utc_second NOT NULL,
-    period_end sb_utc_second NOT NULL,
-    attempt_number INTEGER NOT NULL,
-    provider_endpoint TEXT NOT NULL,
-    provider_api_version TEXT NOT NULL,
-    merchant_account TEXT NOT NULL,
-    amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
-    currency TEXT NOT NULL,
-    attempt_reference TEXT NOT NULL UNIQUE,
-    shopper_reference TEXT NOT NULL,
-    shopper_interaction TEXT NOT NULL CHECK (shopper_interaction = 'ContAuth'),
-    recurring_processing_model TEXT NOT NULL
-        CHECK (recurring_processing_model = 'Subscription'),
-    idempotency_key TEXT NOT NULL UNIQUE,
-    request_fingerprint BYTEA NOT NULL CHECK (octet_length(request_fingerprint) = 32),
-    request_ciphertext BYTEA NOT NULL,
-    request_nonce BYTEA NOT NULL,
-    request_key_version TEXT NOT NULL,
-    processor_payment_id TEXT,
-    status TEXT NOT NULL
-        CHECK (status IN ('prepared', 'running', 'uncertain', 'authorized',
-                          'refused', 'manual_review', 'canceled')),
-    claim_token UUID,
-    fencing_token BIGINT NOT NULL DEFAULT 0,
-    lease_until TIMESTAMPTZ,
-    first_submitted_at sb_utc_second,
-    resolution_deadline sb_utc_second,
-    refusal_reason_code TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    completed_at sb_utc_second,
-    CHECK (period_end > period_start),
-    CHECK (resolution_deadline <= first_submitted_at + INTERVAL '6 days'),
-    CHECK ((status IN ('prepared', 'canceled')
-            AND first_submitted_at IS NULL AND resolution_deadline IS NULL)
-        OR (status NOT IN ('prepared', 'canceled')
-            AND first_submitted_at IS NOT NULL AND resolution_deadline IS NOT NULL)),
-    CHECK ((status = 'running' AND claim_token IS NOT NULL AND lease_until IS NOT NULL)
-        OR (status <> 'running' AND claim_token IS NULL AND lease_until IS NULL)),
-    UNIQUE (subscription_ref, period_start, attempt_number)
-);
-CREATE UNIQUE INDEX idx_sb_charge_attempts_processor_payment
-    ON sb_charge_attempts(processor_payment_id)
-    WHERE processor_payment_id IS NOT NULL;
-```
+`payload_body` is the authoritative callback `BLOB`. The notifier signs and retries those exact bytes.
 
 **No `username` column anywhere.**
 
@@ -694,7 +455,7 @@ Provider references are sensitive operational data. Stored-payment-method refere
 
 `request_fingerprint` is SHA-256 over the normative canonical plaintext request representation defined in section 11, computed before encryption. It must never be computed over randomized ciphertext or loosely ordered JSON. Run migrations through `bridge migrate`; production startup checks the schema version but does not silently migrate.
 
-Every timestamp that enters the consumer protocol or an action key uses `sb_utc_second`. Normalize trusted provider observations and local clocks to whole seconds by truncating fractional seconds before comparison and storage, and serialize them as UTC RFC3339 with `Z`. Operational receipt, lease, and audit timestamps may retain PostgreSQL's finer precision.
+Every timestamp is stored as UTC RFC3339 text with `Z` at second precision. Normalize trusted provider observations and local clocks to whole seconds by truncating fractional seconds before comparison and storage.
 
 Every operator abandonment, requeue, manual attempt resolution, charging-block change, or other exceptional state override inserts an append-only `sb_operator_audit` row in the same transaction. Audit targets use bridge event, attempt, checkout, action, or subscription IDs—not provider-native identifiers. Audit metadata is bounded and must not contain secrets, raw provider payloads, payment-method references, or decrypted requests.
 
@@ -781,7 +542,7 @@ Verify with `STRIPE_WEBHOOK_SECRET`. Processing uses the following sequence:
 
 1. Verify the signature and durably ingest the minimal event record in a short transaction; discard the raw body.
 2. Claim the event and a durable processing lease in a short transaction. Its `processing_key` is the `subscription_ref` when known, otherwise the `checkout_id`; this serializes all observations that can affect the same local aggregate. Every claim or expired-lease reclaim increments the lease's monotonically increasing fencing token, sets a new random claim token, and copies that token and resulting fence into the event while setting it to `running`.
-3. Retrieve authoritative Stripe subscription state outside any database transaction or row lock.
+3. Retrieve authoritative Stripe subscription state outside any database write request.
 4. In another short transaction, lock the local aggregate and conditionally verify the processing action ID, event `running` state, claim token, fencing token, and unexpired ownership in both the event and processing-lease rows. Zero matching rows means the observation is discarded.
 5. Reject an observation that would regress a terminal state, committed period boundary, or local `state_version`. `provider_occurred_at` is never used as an ordering authority. Apply only a real canonical change. In the same transaction, increment `state_version` exactly once, set `state_changed_at` to the transaction time, insert the exact-byte outbox event, and mark the provider event processed.
 
@@ -830,7 +591,7 @@ reference=<stable attempt reference>
 Idempotency-Key=<sb_charge_attempts.idempotency_key>
 ```
 
-The period calendar is computed in UTC from the original activation day. Monthly anniversaries clamp to the last day of shorter months. The next period is not committed until authorization succeeds. A worker may apply a result only when the attempt and scheduled action are both `running` and both action ID, claim token, and fencing token still match. Claims are committed before network I/O; no transaction or row lock remains open during the call.
+The period calendar is computed in UTC from the original activation day. Monthly anniversaries clamp to the last day of shorter months. The next period is not committed until authorization succeeds. A worker may apply a result only when the attempt and scheduled action are both `running` and both action ID, claim token, and fencing token still match. Claims are committed before network I/O; no write request remains open during the call.
 
 **Recovery algorithm**
 
@@ -902,7 +663,10 @@ ADYEN_DATA_ENCRYPTION_KEY=
 BRIDGE_LISTEN=127.0.0.1:8787
 
 # Database
-BRIDGE_DATABASE_URL=postgres://bridge_app:PASSWORD@HOST:5432/bridge?sslmode=require
+BRIDGE_RQLITE_URL=http://127.0.0.1:14001
+BRIDGE_RQLITE_USERNAME=bridge-db
+BRIDGE_RQLITE_PASSWORD=<generated>
+BRIDGE_RQLITE_CONSISTENCY=linearizable
 
 # Optional
 BRIDGE_LOG_LEVEL=info
@@ -934,10 +698,10 @@ Startup must fail fast if the pairing root is not exactly 64 lowercase hexadecim
 
 ## 13. Deployment
 
-- Small app VPS (1–2 vCPU, 1–2 GB RAM) + managed Postgres in same region.
+- Small app VPS (1–2 vCPU, 1–2 GB RAM) plus a dedicated loopback rqlite node owned by the bridge.
 - TLS reverse proxy (Caddy) → bridge on loopback.
 - Dedicated unprivileged runtime user; rootless container or static binary under systemd.
-- First-time VPS install and later binary updates: `scripts/deploy.sh install|update`. The public hostname and full consumer callback URL are required flags or prompts; there is no product-specific default domain. The script installs Debian or RHEL-family host packages and pinned Go from go.dev, then builds Caddy with xcaddy and the deSEC DNS module using the same version pins as the Arkfile VPS path. TLS is Let's Encrypt DNS-01 via deSEC. The script must not assume a consumer path, consumer environment variable names, or a particular organization hostname.
+- First-time install and later updates: `scripts/local-deploy.sh`, `scripts/test-deploy.sh`, `scripts/prod-deploy.sh` and the matching update wrappers, which share `scripts/deploy.sh`. The public hostname and full consumer callback URL are required flags or prompts for VPS profiles; there is no product-specific default domain. The scripts install Debian or RHEL-family host packages and pinned Go from go.dev, build pinned rqlite from source, autogenerate rqlite credentials, then build Caddy with xcaddy and the deSEC DNS module using the same version pins as the Arkfile VPS path. TLS is Let's Encrypt DNS-01 via deSEC. Production and test deploys refuse a host that appears to run Arkfile. The scripts must not assume a consumer path, consumer environment variable names, or a particular organization hostname.
 - Stripe dashboard: register `https://<bridge-host>/v1/webhooks/stripe` for subscription events.
 - Adyen Customer Area: configure the Standard webhook at `https://<bridge-host>/v1/webhooks/adyen`, enable HMAC, and restrict API credentials to required Checkout/recurring operations. Allow the bridge origin on the Adyen client key.
 - If containers are used, ship a `Containerfile` and rootless Podman/Quadlet definitions. Native systemd deployment remains supported.
@@ -988,7 +752,7 @@ Paid subscription cancel: processor dashboard or portal — not consumer admin C
 
 - Stripe test mode: checkout → webhook → mock consumer HTTP server captures POST.
 - Adyen test platform: initial checkout/tokenization → scheduled renewal → refusal → recovery → cancellation.
-- Real PostgreSQL in CI (not SQLite), with at least two scheduler workers proving `SKIP LOCKED` leasing and one-charge behavior.
+- Real rqlite in CI, started with `-fk`, with at least two scheduler workers proving atomic claim leasing and one-charge behavior.
 - Consumer endpoint returns 500 twice then 200: notifier delivers the identical event ID/body and stops after success.
 - A rolled-back provider webhook transaction leaves no state version or outbound event.
 - Reconcile returns exactly the latest committed state and version.
@@ -1000,13 +764,17 @@ Run the same black-box suite against Stripe and Adyen. Each adapter must create 
 
 **Release acceptance**
 
-- `go test ./...`, race-enabled unit tests, migrations on supported PostgreSQL versions, static analysis, and dependency vulnerability scans are green.
+- `go test ./...`, race-enabled unit tests, migrations on the pinned rqlite version, static analysis, and dependency vulnerability scans are green.
 - No callback is sent before its database transaction commits.
 - Killing either notifier or Adyen scheduler at every injected failure point produces no duplicate callback and no duplicate charge.
 - Logs and HTTP responses contain no pairing root, derived key, payment-method reference, provider customer ID, or raw provider payload.
 - Both provider conformance suites pass from a clean database.
 - `fixtures/protocol-v1.json` passes in this repository and its byte-identical mirrored copy passes in the consumer repository.
 - The conformance suite consumes `fixtures/protocol-v1.json` directly and verifies every derived key, signed token, exact callback body/header, reconciliation header, and snapshot body without independently re-entered expected values.
+
+**Local process e2e**
+
+`scripts/testing/e2e-test.sh` runs as the developer, refuses root, and exercises the real `bridge` and `bridge-cli` binaries against a throwaway authenticated rqlite node and a mock consumer. Loopback-only `BRIDGE_FAKE_PROCESSORS=true` may be used for that local suite. Fake processors are rejected unless listen, public URL, and consumer webhook URL are loopback. Production and VPS deployments must not enable fake processors.
 
 **Cross-repo e2e**
 
@@ -1023,11 +791,12 @@ subscription-bridge/
 │   └── protocol-v1.json       # canonical cross-repository protocol fixture
 ├── cmd/
 │   ├── bridge/                # HTTP server main
-│   └── bridge-cli/            # operator CLI
+│   ├── bridge-cli/            # operator CLI
+│   └── e2e-helper/            # local e2e token and mock-consumer helper
 ├── internal/
 │   ├── protocol/              # types + validation
 │   ├── hmac/                  # tokens + webhook + GET auth
-│   ├── store/                 # postgres repositories
+│   ├── store/                 # rqlite repositories
 │   ├── engine/                # state machine + notifier
 │   ├── notify/                # consumer webhook client + retry
 │   ├── scheduler/             # fenced renewal, expiry, dunning, and recovery actions
@@ -1038,7 +807,9 @@ subscription-bridge/
 ├── config/
 │   └── plans.example.yaml
 ├── scripts/
-│   └── deploy.sh              # VPS install/update (Caddy + deSEC + systemd)
+│   ├── deploy.sh              # VPS install/update (Caddy + deSEC + systemd)
+│   └── testing/
+│       └── e2e-test.sh        # developer-only local process e2e
 ├── deploy/
 │   ├── Caddyfile.prod
 │   ├── caddy.service
@@ -1055,7 +826,7 @@ subscription-bridge/
 ## 17. Build phases (bridge repo)
 
 1. **Protocol types + HMAC helpers** — share test vectors with consumer `subbridge` package.
-2. **Postgres migrations + idempotent `/v1/start` workflow** — exercise through a fake adapter, without a protocol stub.
+2. **rqlite migrations + idempotent `/v1/start` workflow** — exercise through a fake adapter, without a protocol stub.
 3. **Provider-neutral engine + outbound notifier** — version state transactionally and POST to a mock consumer with retries.
 4. **Stripe adapter** — Checkout, Billing Portal, webhooks, reconcile, and conformance suite.
 5. **Adyen adapter** — initial Checkout/tokenization, authenticated webhook, and reconcile.

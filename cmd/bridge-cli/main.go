@@ -9,14 +9,11 @@ import (
 	"strings"
 
 	"github.com/arkfile/SubscriptionBridge/internal/adapters"
-	adyenadapter "github.com/arkfile/SubscriptionBridge/internal/adapters/adyen"
-	stripeadapter "github.com/arkfile/SubscriptionBridge/internal/adapters/stripe"
 	"github.com/arkfile/SubscriptionBridge/internal/config"
 	"github.com/arkfile/SubscriptionBridge/internal/engine"
 	"github.com/arkfile/SubscriptionBridge/internal/envelope"
-	"github.com/arkfile/SubscriptionBridge/internal/protocol"
+	"github.com/arkfile/SubscriptionBridge/internal/processors"
 	"github.com/arkfile/SubscriptionBridge/internal/store"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var urlCredentialPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@`)
@@ -35,19 +32,19 @@ func main() {
 		}
 		fmt.Println("ok")
 	case "migrate":
-		pool := mustPool(ctx)
-		defer pool.Close()
-		if err := store.ApplyMigrations(ctx, pool); err != nil {
+		db := mustStore()
+		defer db.Close()
+		if err := store.ApplyMigrations(ctx, db); err != nil {
 			fail(err)
 		}
 		fmt.Println("ok")
 	case "health":
-		pool := mustPool(ctx)
-		defer pool.Close()
-		if err := pool.Ping(ctx); err != nil {
+		db := mustStore()
+		defer db.Close()
+		if err := db.Ping(ctx); err != nil {
 			fail(err)
 		}
-		if err := store.CheckSchema(ctx, pool); err != nil {
+		if err := store.CheckSchema(ctx, db); err != nil {
 			fail(err)
 		}
 		fmt.Println("ok")
@@ -160,7 +157,7 @@ func reconcileSubscriptions(
 	limit int,
 ) ([]map[string]any, error) {
 	var subs []store.Subscription
-	if err := st.InTx(ctx, func(tx store.Tx) error {
+	if err := st.Apply(ctx, func(tx store.Tx) error {
 		var err error
 		subs, err = tx.ListSubscriptions(limit)
 		return err
@@ -204,17 +201,13 @@ func checkConfig() error {
 	return cfg.LoadCatalog()
 }
 
-// mustPool opens a PostgreSQL pool from BRIDGE_DATABASE_URL.
-func mustPool(ctx context.Context) *pgxpool.Pool {
-	url := os.Getenv("BRIDGE_DATABASE_URL")
-	if url == "" {
-		fail(fmt.Errorf("BRIDGE_DATABASE_URL required"))
-	}
-	pool, err := pgxpool.New(ctx, url)
+// mustStore opens the production rqlite store from the environment.
+func mustStore() *store.RQLite {
+	db, err := store.OpenFromEnv(nil)
 	if err != nil {
 		fail(err)
 	}
-	return pool
+	return db
 }
 
 // mustEngine loads config and adapters for operator commands that need provider access.
@@ -226,32 +219,24 @@ func mustEngine(ctx context.Context) (*engine.Engine, func()) {
 	if err := cfg.LoadCatalog(); err != nil {
 		fail(err)
 	}
-	pool := mustPool(ctx)
-	db := store.NewPostgres(pool, nil)
-	ads := map[string]adapters.ProcessorAdapter{}
-	if cfg.StripeSecretKey != "" {
-		ads[protocol.ProcessorStripe] = stripeadapter.New(cfg.StripeSecretKey, cfg.StripeWebhookSecret)
-	}
-	if cfg.AdyenAPIKey != "" {
-		ads[protocol.ProcessorAdyen] = adyenadapter.New(cfg.AdyenAPIKey, cfg.AdyenHMACKey, cfg.AdyenEnvironment, cfg.AdyenLivePrefix)
-	}
+	db := mustStore()
+	ads := processors.Load(cfg)
 	var box *envelope.Box
 	if cfg.AdyenDataEncryptionKey != "" {
 		box, err = envelope.New(cfg.AdyenDataEncryptionKey)
 		if err != nil {
-			pool.Close()
+			db.Close()
 			fail(err)
 		}
 	}
-	return &engine.Engine{Store: db, Config: cfg, Adapters: ads, Box: box}, func() { pool.Close() }
+	return &engine.Engine{Store: db, Config: cfg, Adapters: ads, Box: box}, func() { db.Close() }
 }
 
-// withTx runs fn in a PostgreSQL transaction and exits on error.
+// withTx runs fn in one rqlite write request and exits on error.
 func withTx(ctx context.Context, fn func(store.Tx) error) {
-	pool := mustPool(ctx)
-	defer pool.Close()
-	db := store.NewPostgres(pool, nil)
-	if err := db.InTx(ctx, fn); err != nil {
+	db := mustStore()
+	defer db.Close()
+	if err := db.Apply(ctx, fn); err != nil {
 		fail(err)
 	}
 }

@@ -5,65 +5,65 @@ import (
 )
 
 type Checkout struct {
-	CheckoutID                  string
-	PlanID                      string
-	NormalizedReturnURL         string
-	ProcessorFamily             string
-	RequestFingerprint          []byte
-	ProviderIdempotencyKey      string
-	ProcessorShopperReference   *string
-	Status                      string
-	SubscriptionRef             *string
-	ProcessorCheckoutID         *string
-	ExpiresAt                   time.Time
-	CreatedAt                   time.Time
-	UpdatedAt                   time.Time
+	CheckoutID                string
+	PlanID                    string
+	NormalizedReturnURL       string
+	ProcessorFamily           string
+	RequestFingerprint        []byte
+	ProviderIdempotencyKey    string
+	ProcessorShopperReference *string
+	Status                    string
+	SubscriptionRef           *string
+	ProcessorCheckoutID       *string
+	ExpiresAt                 time.Time
+	CreatedAt                 time.Time
+	UpdatedAt                 time.Time
 }
 
 type Subscription struct {
-	SubscriptionRef             string
-	CheckoutID                  string
-	PlanID                      string
-	Status                      string
-	StateVersion                int64
-	ProcessorFamily             string
-	ProcessorCustomerID         *string
-	ProcessorSubscriptionID     *string
-	ProcessorInitialPaymentID   *string
-	ProcessorShopperReference   *string
-	PaymentMethodCiphertext     []byte
-	PaymentMethodNonce          []byte
-	PaymentMethodKeyVersion     *string
-	CurrentPeriodStart          time.Time
-	CurrentPeriodEnd            time.Time
-	CancelAtPeriodEnd           bool
-	StateChangedAt              time.Time
-	PastDueSince                *time.Time
-	CanceledAt                  *time.Time
-	AutomaticChargingBlocked    bool
-	ChargingBlockReason         *string
-	CreatedAt                   time.Time
-	UpdatedAt                   time.Time
+	SubscriptionRef           string
+	CheckoutID                string
+	PlanID                    string
+	Status                    string
+	StateVersion              int64
+	ProcessorFamily           string
+	ProcessorCustomerID       *string
+	ProcessorSubscriptionID   *string
+	ProcessorInitialPaymentID *string
+	ProcessorShopperReference *string
+	PaymentMethodCiphertext   []byte
+	PaymentMethodNonce        []byte
+	PaymentMethodKeyVersion   *string
+	CurrentPeriodStart        time.Time
+	CurrentPeriodEnd          time.Time
+	CancelAtPeriodEnd         bool
+	StateChangedAt            time.Time
+	PastDueSince              *time.Time
+	CanceledAt                *time.Time
+	AutomaticChargingBlocked  bool
+	ChargingBlockReason       *string
+	CreatedAt                 time.Time
+	UpdatedAt                 time.Time
 }
 
 type OutboundEvent struct {
-	EventID        string
-	EventType      string
+	EventID         string
+	EventType       string
 	SubscriptionRef string
-	CheckoutID     string
-	StateVersion   int64
-	PayloadBody    []byte
-	DeliveryState  string
-	AttemptCount   int
-	NextAttemptAt  *time.Time
-	DeliveredAt    *time.Time
-	DeadLetteredAt *time.Time
-	AbandonedAt    *time.Time
-	LastErrorClass *string
-	ClaimToken     *string
-	FencingToken   int64
-	LeaseUntil     *time.Time
-	CreatedAt      time.Time
+	CheckoutID      string
+	StateVersion    int64
+	PayloadBody     []byte
+	DeliveryState   string
+	AttemptCount    int
+	NextAttemptAt   *time.Time
+	DeliveredAt     *time.Time
+	DeadLetteredAt  *time.Time
+	AbandonedAt     *time.Time
+	LastErrorClass  *string
+	ClaimToken      *string
+	FencingToken    int64
+	LeaseUntil      *time.Time
+	CreatedAt       time.Time
 }
 
 type ProcessorEvent struct {
@@ -96,17 +96,17 @@ type ProcessingLease struct {
 }
 
 type ScheduledAction struct {
-	ActionID       string
-	ActionKey      string
+	ActionID        string
+	ActionKey       string
 	SubscriptionRef string
-	ActionType     string
-	TargetAt       time.Time
-	DueAt          time.Time
-	Status         string
-	ClaimToken     *string
-	FencingToken   int64
-	LeaseUntil     *time.Time
-	LastErrorClass *string
+	ActionType      string
+	TargetAt        time.Time
+	DueAt           time.Time
+	Status          string
+	ClaimToken      *string
+	FencingToken    int64
+	LeaseUntil      *time.Time
+	LastErrorClass  *string
 }
 
 type ChargeAttempt struct {

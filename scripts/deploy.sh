@@ -25,6 +25,10 @@ NC='\033[0m'
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=setup/build-config.sh
+source "$SCRIPT_DIR/setup/build-config.sh"
+# shellcheck source=setup/deploy-common.sh
+source "$SCRIPT_DIR/setup/deploy-common.sh"
 
 # Pinned toolchains. Go matches go.mod / CI. xcaddy and deSEC match the Arkfile VPS pins.
 # Caddy is the current 2.11 security release.
@@ -39,9 +43,16 @@ OS_FAMILY=""
 
 BRIDGE_USER="bridge"
 BRIDGE_GROUP="bridge"
+RQLITE_USER="bridge-rqlite"
+RQLITE_GROUP="bridge-rqlite"
 BRIDGE_ENV="/etc/subscription-bridge/bridge.env"
 BRIDGE_PLANS="/etc/subscription-bridge/plans.yaml"
 BRIDGE_STATE="/var/lib/subscription-bridge"
+RQLITE_AUTH="/etc/subscription-bridge/rqlite-auth.json"
+RQLITE_DATA="/var/lib/subscription-bridge/rqlite"
+DEPLOY_PROFILE="${BRIDGE_DEPLOY_PROFILE:-prod}"
+FORCE_REBUILD_RQLITE=false
+RQLITE_USERNAME="bridge-db"
 CADDY_ENV="/var/lib/caddy/caddy-env"
 BUILD_ROOT="${SUBSCRIPTION_BRIDGE_BUILD_DIR:-/var/tmp/subscription-bridge-build}"
 BUILD_BIN="$BUILD_ROOT/bin"
@@ -96,8 +107,13 @@ Optional:
   --desec-token <token>       Discouraged; prefer the interactive prompt
   -h, --help                  Show this help
 
-The deSEC API token and database URL are prompted so they are not visible in
-process listings. There is no default domain or consumer URL.
+The deSEC API token is prompted so it is not visible in process listings.
+The rqlite password is generated on first install and is never prompted.
+There is no default domain or consumer URL.
+
+Production and test deploys refuse a host that appears to run Arkfile.
+Local deploys may colocate, but still use the bridge's own rqlite service,
+ports 14001/14002, auth file, and data directory.
 
 On Debian/Ubuntu and RHEL-family hosts the script installs curl, git, openssl,
 the local firewall tool, and pinned Go ${GO_VERSION} from go.dev when needed.
@@ -464,6 +480,12 @@ ensure_users_and_dirs() {
     if ! getent passwd "$BRIDGE_USER" >/dev/null; then
         useradd -r -g "$BRIDGE_GROUP" -d "$BRIDGE_STATE" -s /usr/sbin/nologin -c "Subscription Bridge" "$BRIDGE_USER"
     fi
+    if ! getent group "$RQLITE_GROUP" >/dev/null; then
+        groupadd -r "$RQLITE_GROUP"
+    fi
+    if ! getent passwd "$RQLITE_USER" >/dev/null; then
+        useradd -r -g "$RQLITE_GROUP" -d "$RQLITE_DATA" -s /usr/sbin/nologin -c "Subscription Bridge rqlite" "$RQLITE_USER"
+    fi
     if ! getent group caddy >/dev/null; then
         groupadd -r caddy
     fi
@@ -472,6 +494,7 @@ ensure_users_and_dirs() {
     fi
     install -d -m 750 -o root -g "$BRIDGE_GROUP" /etc/subscription-bridge
     install -d -m 700 -o "$BRIDGE_USER" -g "$BRIDGE_GROUP" "$BRIDGE_STATE"
+    install -d -m 750 -o "$RQLITE_USER" -g "$RQLITE_GROUP" "$RQLITE_DATA"
     install -d -m 755 -o caddy -g caddy /var/lib/caddy
     install -d -m 755 -o caddy -g caddy /var/log/caddy
     install -d -m 755 -o root -g root /etc/caddy
@@ -614,8 +637,11 @@ write_caddy_env() {
 }
 
 install_units() {
+    install -m 644 -o root -g root "$REPO_ROOT/deploy/rqlite.service" /etc/systemd/system/subscription-bridge-rqlite.service
     install -m 644 -o root -g root "$REPO_ROOT/deploy/subscription-bridge.service" /etc/systemd/system/subscription-bridge.service
-    install -m 644 -o root -g root "$REPO_ROOT/deploy/caddy.service" /etc/systemd/system/caddy.service
+    if [ "$DEPLOY_PROFILE" != local ]; then
+        install -m 644 -o root -g root "$REPO_ROOT/deploy/caddy.service" /etc/systemd/system/caddy.service
+    fi
     mkdir -p /etc/systemd/system/caddy.service.d
     cat > /etc/systemd/system/caddy.service.d/env.conf <<EOF
 [Service]
@@ -672,7 +698,7 @@ write_bridge_env_if_missing() {
         print_status INFO "Keeping existing $BRIDGE_ENV"
         return 0
     fi
-    local pairing_root database_url stripe_key stripe_wh adyen_key adyen_hmac adyen_client adyen_enc adyen_env adyen_prefix
+    local pairing_root rqlite_password stripe_key stripe_wh adyen_key adyen_hmac adyen_client adyen_enc adyen_env adyen_prefix
     pairing_root=$(prompt_secret "Pairing root (blank to generate): " true)
     if [ -z "$pairing_root" ]; then
         pairing_root=$(openssl rand -hex 32)
@@ -683,7 +709,8 @@ write_bridge_env_if_missing() {
             die "Pairing root must be exactly 64 lowercase hexadecimal characters"
         fi
     fi
-    database_url=$(prompt_secret "BRIDGE_DATABASE_URL: " false)
+    rqlite_password=$(openssl rand -hex 32)
+    print_status SUCCESS "Generated rqlite credentials"
     if is_tty; then
         echo
         echo "Processor credentials may be left blank and filled in $BRIDGE_ENV later."
@@ -695,7 +722,11 @@ write_bridge_env_if_missing() {
     adyen_key=$(prompt_secret "ADYEN_API_KEY (blank to skip): " true)
     adyen_hmac=$(prompt_secret "ADYEN_HMAC_KEY (blank to skip): " true)
     adyen_client=$(prompt_secret "ADYEN_CLIENT_KEY (blank to skip): " true)
-    adyen_enc=$(prompt_secret "ADYEN_DATA_ENCRYPTION_KEY (blank to skip): " true)
+    adyen_enc=$(prompt_secret "ADYEN_DATA_ENCRYPTION_KEY (blank to generate): " true)
+    if [ -z "$adyen_enc" ]; then
+        adyen_enc=$(openssl rand -hex 32)
+        print_status SUCCESS "Generated ADYEN_DATA_ENCRYPTION_KEY"
+    fi
     adyen_env=$(prompt_optional "ADYEN_ENVIRONMENT (test or live): ")
     if [ "$adyen_env" != test ] && [ "$adyen_env" != live ]; then
         die "ADYEN_ENVIRONMENT must be set explicitly to test or live"
@@ -708,12 +739,19 @@ write_bridge_env_if_missing() {
     old_umask=$(umask)
     umask 077
     {
-        printf 'BRIDGE_PUBLIC_URL=https://%s\n' "$DOMAIN"
+        if [ "$DEPLOY_PROFILE" = local ]; then
+            printf 'BRIDGE_PUBLIC_URL=http://127.0.0.1:8787\n'
+        else
+            printf 'BRIDGE_PUBLIC_URL=https://%s\n' "$DOMAIN"
+        fi
         printf 'CONSUMER_WEBHOOK_URL=%s\n' "$CONSUMER_URL"
         printf 'BRIDGE_CONSUMER_PAIRING_ROOT=%s\n' "$pairing_root"
         printf 'BRIDGE_LISTEN=127.0.0.1:8787\n'
         printf 'BRIDGE_PLANS_PATH=%s\n' "$BRIDGE_PLANS"
-        printf 'BRIDGE_DATABASE_URL=%s\n' "$database_url"
+        printf 'BRIDGE_RQLITE_URL=%s\n' "$BRIDGE_RQLITE_URL"
+        printf 'BRIDGE_RQLITE_USERNAME=%s\n' "$RQLITE_USERNAME"
+        printf 'BRIDGE_RQLITE_PASSWORD=%s\n' "$rqlite_password"
+        printf 'BRIDGE_RQLITE_CONSISTENCY=linearizable\n'
         printf 'BRIDGE_DEFAULT_PROCESSOR=stripe\n'
         printf 'STRIPE_SECRET_KEY=%s\n' "$stripe_key"
         printf 'STRIPE_WEBHOOK_SECRET=%s\n' "$stripe_wh"
@@ -735,6 +773,38 @@ write_bridge_env_if_missing() {
     chown root:"$BRIDGE_GROUP" "$BRIDGE_ENV"
     chmod 640 "$BRIDGE_ENV"
     print_status SUCCESS "Wrote $BRIDGE_ENV"
+    umask 077
+    cat > "$RQLITE_AUTH" <<EOF
+[
+  {
+    "username": "${RQLITE_USERNAME}",
+    "password": "${rqlite_password}",
+    "perms": ["all"]
+  }
+]
+EOF
+    umask "$old_umask"
+    chown "$RQLITE_USER":"$RQLITE_GROUP" "$RQLITE_AUTH"
+    chmod 640 "$RQLITE_AUTH"
+    print_status SUCCESS "Wrote rqlite auth file"
+}
+
+build_and_start_rqlite() {
+    print_status INFO "Building pinned rqlite if needed..."
+    local rebuild_args=()
+    if [ "$FORCE_REBUILD_RQLITE" = true ]; then
+        rebuild_args+=(--force-rebuild-rqlite)
+    fi
+    bash "$SCRIPT_DIR/setup/rqlite-build.sh" "${rebuild_args[@]}"
+    systemctl enable subscription-bridge-rqlite
+    systemctl restart subscription-bridge-rqlite
+    local user password
+    user=$(env_get BRIDGE_RQLITE_USERNAME "$BRIDGE_ENV")
+    password=$(env_get BRIDGE_RQLITE_PASSWORD "$BRIDGE_ENV")
+    if ! wait_for_rqlite_ready "$BRIDGE_RQLITE_URL" "$user" "$password"; then
+        die "rqlite did not become ready"
+    fi
+    print_status SUCCESS "rqlite is ready"
 }
 
 install_plans_if_missing() {
@@ -806,8 +876,12 @@ try_start_bridge() {
     systemctl restart subscription-bridge
     local i
     for i in $(seq 1 15); do
-        if curl -sk "https://${DOMAIN}/health" 2>/dev/null | grep -qx "ok"; then
-            print_status SUCCESS "Bridge is healthy at https://${DOMAIN}/health"
+        health_url="https://${DOMAIN}/health"
+        if [ "$DEPLOY_PROFILE" = local ]; then
+            health_url="http://127.0.0.1:8787/health"
+        fi
+        if curl -sk "$health_url" 2>/dev/null | grep -qx "ok"; then
+            print_status SUCCESS "Bridge is healthy at $health_url"
             return 0
         fi
         sleep 2
@@ -897,6 +971,14 @@ parse_args() {
                 REBUILD_CADDY=true
                 shift
                 ;;
+            --profile)
+                DEPLOY_PROFILE="$2"
+                shift 2
+                ;;
+            --force-rebuild-rqlite)
+                FORCE_REBUILD_RQLITE=true
+                shift
+                ;;
             --external-firewall-confirmed)
                 EXTERNAL_FIREWALL_CONFIRMED=true
                 shift
@@ -937,6 +1019,16 @@ resolve_identity_from_env() {
 }
 
 ensure_identity() {
+    case "$DEPLOY_PROFILE" in
+        local) RQLITE_USERNAME="bridge-local" ;;
+        test) RQLITE_USERNAME="bridge-test" ;;
+        *) RQLITE_USERNAME="bridge-db" ;;
+    esac
+    if [ "$DEPLOY_PROFILE" = local ]; then
+        DOMAIN="${DOMAIN:-localhost}"
+        CONSUMER_URL="${CONSUMER_URL:-http://127.0.0.1:9999/api/webhooks/subscription-bridge}"
+        return 0
+    fi
     if [ -z "$DOMAIN" ]; then
         DOMAIN=$(prompt_nonempty "Public hostname (e.g. billing.example.com): ")
     fi
@@ -948,6 +1040,9 @@ ensure_identity() {
 }
 
 ensure_desec_token() {
+    if [ "$DEPLOY_PROFILE" = local ]; then
+        return 0
+    fi
     if [ -z "$DESEC_TOKEN" ] && [ -f "$CADDY_ENV" ]; then
         DESEC_TOKEN=$(env_get DESEC_TOKEN "$CADDY_ENV")
     fi
@@ -962,6 +1057,7 @@ ensure_desec_token() {
 
 preflight() {
     print_status INFO "Repository: $REPO_ROOT"
+    guard_against_arkfile_host "$DEPLOY_PROFILE"
     install_host_packages
     ensure_go
     local cmd
@@ -970,6 +1066,10 @@ preflight() {
             die "Required tool still missing after package install: $cmd"
         fi
     done
+    if [ "$DEPLOY_PROFILE" = local ]; then
+        print_status INFO "Local profile: skipping public DNS check"
+        return 0
+    fi
     local public_ip domain_ip
     public_ip=$(detect_public_ip)
     [ -n "$public_ip" ] || die "Failed to detect this host's public IPv4"
@@ -1014,19 +1114,28 @@ cmd_install() {
     ensure_desec_token
     confirm_install
     preflight
-    configure_firewall "$OS_FAMILY"
+    if [ "$DEPLOY_PROFILE" != local ]; then
+        configure_firewall "$OS_FAMILY"
+    fi
     ensure_users_and_dirs
     build_bridge_binaries
-    install_caddy_binary
-    write_caddy_env
-    render_caddyfile
+    if [ "$DEPLOY_PROFILE" != local ]; then
+        install_caddy_binary
+        write_caddy_env
+        render_caddyfile
+    fi
     install_units
     maybe_selinux
-    validate_caddyfile
+    if [ "$DEPLOY_PROFILE" != local ]; then
+        validate_caddyfile
+    fi
     write_bridge_env_if_missing
     install_plans_if_missing
+    build_and_start_rqlite
     maybe_migrate
-    start_caddy
+    if [ "$DEPLOY_PROFILE" != local ]; then
+        start_caddy
+    fi
     try_start_bridge
     print_next_steps
 }
@@ -1035,10 +1144,12 @@ cmd_update() {
     [ -f "$BRIDGE_ENV" ] || die "No existing install ($BRIDGE_ENV missing). Run install first."
     resolve_identity_from_env
     ensure_identity
-    if [ -z "$DESEC_TOKEN" ] && [ -f "$CADDY_ENV" ]; then
-        DESEC_TOKEN=$(env_get DESEC_TOKEN "$CADDY_ENV")
+    if [ "$DEPLOY_PROFILE" != local ]; then
+        if [ -z "$DESEC_TOKEN" ] && [ -f "$CADDY_ENV" ]; then
+            DESEC_TOKEN=$(env_get DESEC_TOKEN "$CADDY_ENV")
+        fi
+        [ -n "$DESEC_TOKEN" ] || die "Missing deSEC token in $CADDY_ENV"
     fi
-    [ -n "$DESEC_TOKEN" ] || die "Missing deSEC token in $CADDY_ENV"
     if [ -z "$ACME_EMAIL" ] && [ -f /etc/caddy/Caddyfile ]; then
         ACME_EMAIL=$(awk '/^[[:space:]]*email / { print $2; exit }' /etc/caddy/Caddyfile || true)
     fi
@@ -1046,12 +1157,19 @@ cmd_update() {
     preflight
     ensure_users_and_dirs
     build_bridge_binaries
-    install_caddy_binary
-    render_caddyfile
+    if [ "$DEPLOY_PROFILE" != local ]; then
+        install_caddy_binary
+        render_caddyfile
+    fi
     install_units
-    validate_caddyfile
+    if [ "$DEPLOY_PROFILE" != local ]; then
+        validate_caddyfile
+    fi
+    build_and_start_rqlite
     maybe_migrate
-    start_caddy
+    if [ "$DEPLOY_PROFILE" != local ]; then
+        start_caddy
+    fi
     try_start_bridge
     print_next_steps
 }

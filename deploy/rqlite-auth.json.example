@@ -1,0 +1,7 @@
+[
+  {
+    "username": "bridge-db",
+    "password": "REPLACE_WITH_GENERATED_PASSWORD",
+    "perms": ["all"]
+  }
+]

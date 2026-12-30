@@ -115,7 +115,7 @@ func (s *Server) portal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var family, customer, shopper, checkoutID, planID, status string
-	err = s.Store.InTx(r.Context(), func(tx store.Tx) error {
+	err = s.Store.Apply(r.Context(), func(tx store.Tx) error {
 		sub, err := tx.GetSubscription(claims.SubscriptionRef)
 		if err != nil {
 			return err
@@ -270,7 +270,7 @@ func (s *Server) mockActivate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var subRef string
-	_ = s.Store.InTx(r.Context(), func(tx store.Tx) error {
+	_ = s.Store.Apply(r.Context(), func(tx store.Tx) error {
 		co, err := tx.GetCheckout(id)
 		if err != nil {
 			return err
@@ -333,7 +333,7 @@ func (s *Server) mockReplay(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.MockReplay != nil {
 		var body []byte
-		err := s.Store.InTx(r.Context(), func(tx store.Tx) error {
+		err := s.Store.Apply(r.Context(), func(tx store.Tx) error {
 			ev, err := tx.LatestOutbound(ref)
 			if err != nil {
 				return err

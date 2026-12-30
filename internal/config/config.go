@@ -27,7 +27,10 @@ type Config struct {
 	AdyenEnvironment        string
 	AdyenDataEncryptionKey  string
 	Listen                  string
-	DatabaseURL             string
+	RqliteURL               string
+	RqliteUsername          string
+	RqlitePassword          string
+	RqliteConsistency       string
 	LogLevel                string
 	SchedulerEnabled        bool
 	RenewalRetryDelays      []time.Duration
@@ -39,6 +42,7 @@ type Config struct {
 	Catalog                 Catalog
 	DevMode                 bool
 	ImmediateCancelEnabled  bool
+	FakeProcessors          bool
 }
 
 type Catalog struct {
@@ -47,12 +51,12 @@ type Catalog struct {
 }
 
 type Plan struct {
-	Processor   string
-	Currency    string
-	AmountMinor int64
-	Interval    string
-	Stripe      StripePlan
-	Adyen       AdyenPlan
+	Processor   string     `yaml:"processor"`
+	Currency    string     `yaml:"currency"`
+	AmountMinor int64      `yaml:"amount_minor"`
+	Interval    string     `yaml:"interval"`
+	Stripe      StripePlan `yaml:"stripe"`
+	Adyen       AdyenPlan  `yaml:"adyen"`
 }
 
 type StripePlan struct {
@@ -85,12 +89,16 @@ func Load() (Config, error) {
 		AdyenEnvironment:       getenv("ADYEN_ENVIRONMENT", "test"),
 		AdyenDataEncryptionKey: strings.TrimSpace(os.Getenv("ADYEN_DATA_ENCRYPTION_KEY")),
 		Listen:                 getenv("BRIDGE_LISTEN", "127.0.0.1:8787"),
-		DatabaseURL:            strings.TrimSpace(os.Getenv("BRIDGE_DATABASE_URL")),
+		RqliteURL:              strings.TrimSpace(os.Getenv("BRIDGE_RQLITE_URL")),
+		RqliteUsername:         strings.TrimSpace(os.Getenv("BRIDGE_RQLITE_USERNAME")),
+		RqlitePassword:         os.Getenv("BRIDGE_RQLITE_PASSWORD"),
+		RqliteConsistency:      getenv("BRIDGE_RQLITE_CONSISTENCY", "linearizable"),
 		LogLevel:               getenv("BRIDGE_LOG_LEVEL", "info"),
 		SchedulerEnabled:       getenv("BRIDGE_SCHEDULER_ENABLED", "true") != "false",
 		QuarantineEnabled:      getenv("BRIDGE_PROVIDER_PAYLOAD_QUARANTINE_ENABLED", "false") == "true",
 		PlansPath:              getenv("BRIDGE_PLANS_PATH", "config/plans.yaml"),
 		ImmediateCancelEnabled: getenv("BRIDGE_IMMEDIATE_CANCEL_ENABLED", "false") == "true",
+		FakeProcessors:         getenv("BRIDGE_FAKE_PROCESSORS", "false") == "true",
 	}
 	var err error
 	cfg.RenewalRetryDelays, err = parseDurations(getenv("BRIDGE_RENEWAL_RETRY_DELAYS", "24h,72h,120h"))
@@ -144,7 +152,7 @@ func ParseCatalog(raw []byte) (Catalog, error) {
 	return Catalog{DefaultProcessor: file.DefaultProcessor, Plans: file.Plans}, nil
 }
 
-// ValidateCore checks pairing root, URLs, listen address, and database URL.
+// ValidateCore checks pairing root, URLs, listen address, and rqlite settings.
 func (c Config) ValidateCore() error {
 	if _, err := hmac.ParsePairingRoot(c.PairingRoot); err != nil {
 		return fmt.Errorf("BRIDGE_CONSUMER_PAIRING_ROOT: %w", err)
@@ -155,15 +163,83 @@ func (c Config) ValidateCore() error {
 	if err := protocol.IsHTTPSPublicURL(c.ConsumerWebhookURL); err != nil {
 		return fmt.Errorf("CONSUMER_WEBHOOK_URL: %w", err)
 	}
-	if c.DatabaseURL == "" {
-		return fmt.Errorf("BRIDGE_DATABASE_URL is required")
+	lowerURL := strings.ToLower(c.RqliteURL)
+	if strings.Contains(lowerURL, "postgres") {
+		return fmt.Errorf("BRIDGE_RQLITE_URL must be an rqlite HTTP URL")
 	}
-	host, _, err := net.SplitHostPort(c.Listen)
+	if c.RqliteURL == "" {
+		return fmt.Errorf("BRIDGE_RQLITE_URL is required")
+	}
+	if c.RqliteUsername == "" || c.RqlitePassword == "" {
+		return fmt.Errorf("BRIDGE_RQLITE_USERNAME and BRIDGE_RQLITE_PASSWORD are required")
+	}
+	if c.RqliteConsistency != "linearizable" {
+		return fmt.Errorf("BRIDGE_RQLITE_CONSISTENCY must be linearizable")
+	}
+	parsed, err := url.Parse(c.RqliteURL)
+	if err != nil {
+		return fmt.Errorf("BRIDGE_RQLITE_URL: %w", err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("BRIDGE_RQLITE_URL must use http or https")
+	}
+	host := parsed.Hostname()
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return fmt.Errorf("BRIDGE_RQLITE_URL must use a loopback host")
+	}
+	if parsed.Port() == "4001" || parsed.Port() == "4002" {
+		return fmt.Errorf("BRIDGE_RQLITE_URL must not use Arkfile's default rqlite ports")
+	}
+	listenHost, _, err := net.SplitHostPort(c.Listen)
 	if err != nil {
 		return fmt.Errorf("BRIDGE_LISTEN: %w", err)
 	}
-	if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+	if ip := net.ParseIP(listenHost); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
 		// Allowed; TLS is expected at the reverse proxy.
+	}
+	if c.FakeProcessors {
+		if err := requireLoopbackListen(c.Listen); err != nil {
+			return fmt.Errorf("BRIDGE_FAKE_PROCESSORS: %w", err)
+		}
+		if err := requireLoopbackURL(c.PublicURL); err != nil {
+			return fmt.Errorf("BRIDGE_FAKE_PROCESSORS: BRIDGE_PUBLIC_URL: %w", err)
+		}
+		if err := requireLoopbackURL(c.ConsumerWebhookURL); err != nil {
+			return fmt.Errorf("BRIDGE_FAKE_PROCESSORS: CONSUMER_WEBHOOK_URL: %w", err)
+		}
+	}
+	return nil
+}
+
+// requireLoopbackListen rejects fake-processor mode on a non-loopback bind.
+func requireLoopbackListen(listen string) error {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return err
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("listen address must be loopback")
+	}
+	return nil
+}
+
+// requireLoopbackURL rejects fake-processor mode unless the URL host is loopback.
+func requireLoopbackURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	host := u.Hostname()
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("URL host must be loopback")
 	}
 	return nil
 }
@@ -214,13 +290,17 @@ func (c Config) ValidatePlans() error {
 			selected[protocol.ProcessorAdyen] = true
 		}
 	}
-	if selected[protocol.ProcessorStripe] {
+	if selected[protocol.ProcessorStripe] && !c.FakeProcessors {
 		if c.StripeSecretKey == "" || c.StripeWebhookSecret == "" {
 			return fmt.Errorf("stripe credentials are required for configured stripe plans")
 		}
 	}
 	if selected[protocol.ProcessorAdyen] {
-		if c.AdyenAPIKey == "" || c.AdyenHMACKey == "" || c.AdyenClientKey == "" || c.AdyenDataEncryptionKey == "" {
+		if c.FakeProcessors {
+			if c.AdyenDataEncryptionKey == "" {
+				return fmt.Errorf("ADYEN_DATA_ENCRYPTION_KEY is required for configured adyen plans")
+			}
+		} else if c.AdyenAPIKey == "" || c.AdyenHMACKey == "" || c.AdyenClientKey == "" || c.AdyenDataEncryptionKey == "" {
 			return fmt.Errorf("adyen credentials, client key, and data-encryption key are required for configured adyen plans")
 		}
 		if c.AdyenEnvironment != "test" && c.AdyenEnvironment != "live" {
