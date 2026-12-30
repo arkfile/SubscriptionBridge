@@ -47,6 +47,36 @@ func openTestRQLite(t *testing.T) *RQLite {
 	return db
 }
 
+// TestRQLiteConcurrentApplyMigrations lets two clients migrate the same node safely.
+func TestRQLiteConcurrentApplyMigrations(t *testing.T) {
+	raw := os.Getenv("BRIDGE_TEST_RQLITE_URL")
+	if raw == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("BRIDGE_TEST_RQLITE_URL is required in CI")
+		}
+		t.Skip("BRIDGE_TEST_RQLITE_URL not set")
+	}
+	user := os.Getenv("BRIDGE_TEST_RQLITE_USERNAME")
+	pass := os.Getenv("BRIDGE_TEST_RQLITE_PASSWORD")
+	errCh := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			db, err := OpenRQLite(raw, user, pass, nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer db.Close()
+			errCh <- ApplyMigrations(context.Background(), db)
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestRQLiteMigrationsAndForeignKeys applies schema and rejects orphan rows.
 func TestRQLiteMigrationsAndForeignKeys(t *testing.T) {
 	db := openTestRQLite(t)

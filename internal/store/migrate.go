@@ -49,6 +49,10 @@ func ApplyMigrations(ctx context.Context, db *RQLite) error {
 			Arguments: []any{f.version, now},
 		})
 		if err := db.write(ctx, params); err != nil {
+			applied, checkErr := migrationApplied(ctx, db, f.version)
+			if checkErr == nil && applied > 0 {
+				continue
+			}
 			return fmt.Errorf("migration %d: %w", f.version, err)
 		}
 	}
