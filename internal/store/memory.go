@@ -344,6 +344,12 @@ func (t *memTx) ownedOutbound(eventID, claimToken string, fence int64) (Outbound
 	return e, nil
 }
 
+// ExpectOutboundFence fails if the outbound claim token or fence no longer matches.
+func (t *memTx) ExpectOutboundFence(eventID, claimToken string, fence int64) error {
+	_, err := t.ownedOutbound(eventID, claimToken, fence)
+	return err
+}
+
 // CompleteOutbound marks a claimed outbound event delivered.
 func (t *memTx) CompleteOutbound(eventID, claimToken string, fence int64, now time.Time) error {
 	e, err := t.ownedOutbound(eventID, claimToken, fence)
@@ -865,6 +871,18 @@ func (t *memTx) ListAttempts(statuses []string, limit int) ([]ChargeAttempt, err
 
 // aNum returns a charge attempt's sequence number for sorting.
 func aNum(a ChargeAttempt) int { return a.AttemptNumber }
+
+// ExpectAttemptFence fails if the attempt claim token or fence no longer matches.
+func (t *memTx) ExpectAttemptFence(attemptID, claimToken string, fence int64) error {
+	a, err := t.GetAttempt(attemptID)
+	if err != nil {
+		return err
+	}
+	if a.Status != "running" || a.ClaimToken == nil || *a.ClaimToken != claimToken || a.FencingToken != fence {
+		return ErrNotOwned
+	}
+	return nil
+}
 
 // UpdateAttempt writes charge-attempt status and provider correlation.
 func (t *memTx) UpdateAttempt(a ChargeAttempt) error {

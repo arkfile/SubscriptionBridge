@@ -96,14 +96,22 @@ func (n *Notifier) RunOnce(ctx context.Context) error {
 	case resp.StatusCode >= 200 && resp.StatusCode <= 299:
 		n.clearAlertState(ev.EventID)
 		return n.Store.Apply(ctx, func(tx store.Tx) error {
-			return tx.CompleteOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, tx.Now())
+			err := tx.CompleteOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, tx.Now())
+			if errors.Is(err, store.ErrNotOwned) {
+				return nil
+			}
+			return err
 		})
 	case resp.StatusCode == 408 || resp.StatusCode == 425 || resp.StatusCode == 429 || resp.StatusCode >= 500:
 		return n.retry(ctx, ev, statusClass(resp.StatusCode))
 	case resp.StatusCode >= 400 && resp.StatusCode <= 499:
 		n.clearAlertState(ev.EventID)
 		return n.Store.Apply(ctx, func(tx store.Tx) error {
-			return tx.DeadLetterOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, tx.Now(), statusClass(resp.StatusCode))
+			err := tx.DeadLetterOutbound(ev.EventID, *ev.ClaimToken, ev.FencingToken, tx.Now(), statusClass(resp.StatusCode))
+			if errors.Is(err, store.ErrNotOwned) {
+				return nil
+			}
+			return err
 		})
 	default:
 		return n.retry(ctx, ev, statusClass(resp.StatusCode))

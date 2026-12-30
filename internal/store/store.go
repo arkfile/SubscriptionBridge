@@ -50,6 +50,7 @@ type Tx interface {
 	GetOutbound(eventID string) (OutboundEvent, error)
 	ListOutbound(state string, limit int) ([]OutboundEvent, error)
 	ClaimDueOutbound(now time.Time, lease time.Duration) (OutboundEvent, error)
+	ExpectOutboundFence(eventID, claimToken string, fence int64) error
 	CompleteOutbound(eventID, claimToken string, fence int64, now time.Time) error
 	RetryOutbound(eventID, claimToken string, fence int64, next time.Time, errClass string) error
 	DeadLetterOutbound(eventID, claimToken string, fence int64, now time.Time, errClass string) error
@@ -82,6 +83,7 @@ type Tx interface {
 	GetAttemptsForAction(actionID string) ([]ChargeAttempt, error)
 	ListAttempts(statuses []string, limit int) ([]ChargeAttempt, error)
 	UpdateAttempt(a ChargeAttempt) error
+	ExpectAttemptFence(attemptID, claimToken string, fence int64) error
 	ClaimAttemptWithAction(actionID, attemptID, claimToken string, fence int64, now time.Time, lease time.Duration, resolutionDeadline time.Time) (ScheduledAction, ChargeAttempt, error)
 
 	ListSubscriptions(limit int) ([]Subscription, error)

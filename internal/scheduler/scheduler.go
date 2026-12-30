@@ -72,12 +72,23 @@ func (s *Scheduler) Loop(ctx context.Context, interval time.Duration) {
 // runExpire claims a due expire action and transitions the subscription to expired.
 func (s *Scheduler) runExpire(ctx context.Context) error {
 	now := s.now()
-	return s.Store.Apply(ctx, func(tx store.Tx) error {
-		action, err := tx.ClaimDueAction(now, s.lease(), "pending", protocol.ActionExpire)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
+	var action store.ScheduledAction
+	err := s.Store.Apply(ctx, func(tx store.Tx) error {
+		var err error
+		action, err = tx.ClaimDueAction(now, s.lease(), "pending", protocol.ActionExpire)
+		return err
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = s.Store.Apply(ctx, func(tx store.Tx) error {
+		if action.ClaimToken == nil {
+			return store.ErrNotOwned
 		}
-		if err != nil {
+		if err := tx.ExpectActionFence(action.ActionID, *action.ClaimToken, action.FencingToken); err != nil {
 			return err
 		}
 		sub, err := tx.GetSubscription(action.SubscriptionRef)
@@ -93,6 +104,10 @@ func (s *Scheduler) runExpire(ctx context.Context) error {
 		}
 		return tx.FinishAction(action.ActionID, *action.ClaimToken, action.FencingToken, "completed", nil, nil)
 	})
+	if errors.Is(err, store.ErrNotOwned) {
+		return nil
+	}
+	return err
 }
 
 // runRenew prepares a pending Adyen renew action and charges it.
@@ -102,10 +117,6 @@ func (s *Scheduler) runRenew(ctx context.Context) error {
 	err := s.Store.Apply(ctx, func(tx store.Tx) error {
 		var err error
 		action, err = tx.ClaimDueAction(tx.Now(), s.lease(), "pending", protocol.ActionRenew)
-		if err != nil {
-			return err
-		}
-		attempt, err = s.ensurePrepared(tx, action)
 		return err
 	})
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, protocol.ErrAutomaticChargeBlocked) {
@@ -114,7 +125,46 @@ func (s *Scheduler) runRenew(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	err = s.Store.Apply(ctx, func(tx store.Tx) error {
+		if action.ClaimToken == nil {
+			return store.ErrNotOwned
+		}
+		if err := tx.ExpectActionFence(action.ActionID, *action.ClaimToken, action.FencingToken); err != nil {
+			return err
+		}
+		var err error
+		attempt, err = s.ensurePrepared(tx, action)
+		return err
+	})
+	if errors.Is(err, store.ErrConflict) {
+		attempt, err = s.openAttempt(ctx, action.ActionID)
+	}
+	if errors.Is(err, protocol.ErrAutomaticChargeBlocked) || errors.Is(err, store.ErrNotOwned) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	return s.submit(ctx, action, attempt, false)
+}
+
+// openAttempt returns the prepared, running, or uncertain attempt for an action.
+func (s *Scheduler) openAttempt(ctx context.Context, actionID string) (store.ChargeAttempt, error) {
+	var found store.ChargeAttempt
+	err := s.Store.Apply(ctx, func(tx store.Tx) error {
+		attempts, err := tx.GetAttemptsForAction(actionID)
+		if err != nil {
+			return err
+		}
+		for _, a := range attempts {
+			if a.Status == "prepared" || a.Status == "uncertain" || a.Status == "running" {
+				found = a
+				return nil
+			}
+		}
+		return store.ErrNotFound
+	})
+	return found, err
 }
 
 // runUncertain exact-replays an uncertain attempt or moves it to manual_review at deadline.
@@ -126,7 +176,19 @@ func (s *Scheduler) runUncertain(ctx context.Context) error {
 	err := s.Store.Apply(ctx, func(tx store.Tx) error {
 		var err error
 		action, err = tx.ClaimDueAction(now, s.lease(), "uncertain", protocol.ActionRenew)
-		if err != nil {
+		return err
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = s.Store.Apply(ctx, func(tx store.Tx) error {
+		if action.ClaimToken == nil {
+			return store.ErrNotOwned
+		}
+		if err := tx.ExpectActionFence(action.ActionID, *action.ClaimToken, action.FencingToken); err != nil {
 			return err
 		}
 		attempts, err := tx.GetAttemptsForAction(action.ActionID)
@@ -354,6 +416,12 @@ func (s *Scheduler) submit(ctx context.Context, action store.ScheduledAction, at
 		}
 		if cur.ClaimToken == nil || *cur.ClaimToken != claim || cur.FencingToken != fence {
 			return nil
+		}
+		if err := tx.ExpectAttemptFence(cur.AttemptID, claim, fence); err != nil {
+			return err
+		}
+		if err := tx.ExpectActionFence(action.ActionID, claim, fence); err != nil {
+			return err
 		}
 		if callErr != nil || res.Uncertain {
 			cur.Status = "uncertain"

@@ -193,8 +193,9 @@ func mapWriteErr(err error) error {
 	switch {
 	case strings.Contains(msg, "unique constraint failed"):
 		return ErrConflict
+	case strings.Contains(msg, "check constraint failed: fence_mismatch"):
+		return ErrNotOwned
 	case strings.Contains(msg, "check constraint failed: version_unchanged"),
-		strings.Contains(msg, "check constraint failed: fence_mismatch"),
 		strings.Contains(msg, "check constraint failed: status_mismatch"):
 		return ErrAssertFailed
 	default:

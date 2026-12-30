@@ -93,7 +93,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) {
 // mapStartError maps start-checkout failures to concise client status codes.
 func (s *Server) mapStartError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, protocol.ErrCheckoutConflict), errors.Is(err, protocol.ErrCheckoutTerminal):
+	case errors.Is(err, protocol.ErrCheckoutConflict), errors.Is(err, protocol.ErrCheckoutTerminal), errors.Is(err, store.ErrConflict):
 		writeClientError(w, http.StatusConflict)
 	case errors.Is(err, protocol.ErrUnknownPlan):
 		writeClientError(w, http.StatusBadRequest)

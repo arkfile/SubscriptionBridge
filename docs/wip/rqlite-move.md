@@ -66,7 +66,7 @@ rqlite's supported transaction is one HTTP request. Statements in that request s
 - `Commit()` as a no-op
 - `Rollback()` as a no-op
 
-Arkfile currently calls `db.Begin()` through that driver. Copying that pattern into Subscription Bridge would silently drop atomicity. A state update could commit without its outbound event, or a charge-attempt row could commit without its fence update.
+Arkfile previously called `db.Begin()` through that driver. Copying that pattern into Subscription Bridge would silently drop atomicity. A state update could commit without its outbound event, or a charge-attempt row could commit without its fence update.
 
 The safe rqlite model is:
 

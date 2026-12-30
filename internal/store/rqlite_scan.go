@@ -60,8 +60,9 @@ func scanInt64(v any) (int64, error) {
 	case json.Number:
 		return t.Int64()
 	case float64:
-		if t != float64(int64(t)) {
-			return 0, fmt.Errorf("non-integer numeric value")
+		const maxSafe = 1 << 53
+		if t != float64(int64(t)) || t > maxSafe || t < -maxSafe {
+			return 0, fmt.Errorf("non-integer or unsafe numeric value")
 		}
 		return int64(t), nil
 	case string:

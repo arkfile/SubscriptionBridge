@@ -13,6 +13,7 @@ jobs:
       BRIDGE_TEST_RQLITE_PASSWORD: ci-rqlite-password
       RQLITE_VERSION: "10.8.1"
       RQLITE_EXPECTED_COMMIT: bd9f40e0d939236530cced7d6fa533e27c10cfdf
+      RQLITE_SHA256_LINUX_AMD64: 74071c12c41e7cbb83c844fcbcd2f1adde578bbb9549be0cf18c0a3616e8b4ea
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -22,6 +23,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL -o /tmp/rqlite.tar.gz "https://github.com/rqlite/rqlite/releases/download/v${RQLITE_VERSION}/rqlite-v${RQLITE_VERSION}-linux-amd64.tar.gz"
+          echo "${RQLITE_SHA256_LINUX_AMD64}  /tmp/rqlite.tar.gz" | sha256sum -c -
           tar -C /tmp -xzf /tmp/rqlite.tar.gz
           sudo install -m 755 /tmp/rqlite-v${RQLITE_VERSION}-linux-amd64/rqlited /usr/local/bin/rqlited
           mkdir -p /tmp/rqlite-data
@@ -49,6 +51,14 @@ jobs:
           set -euo pipefail
           if grep -R --include='*.go' --exclude='*_test.go' -nE 'gorqlite/stdlib|db\.Begin\(|jackc/pgx|FOR UPDATE|SKIP LOCKED|postgres://' --exclude-dir=docs .; then
             echo "forbidden PostgreSQL or interactive-transaction API found"
+            exit 1
+          fi
+      - name: Require rqlite tests to run
+        run: |
+          set -euo pipefail
+          go test -count=1 ./internal/store ./internal/engine -run 'TestRQLite' | tee /tmp/rqlite-tests.out
+          if grep -q 'SKIP' /tmp/rqlite-tests.out; then
+            echo "rqlite tests skipped"
             exit 1
           fi
       - run: go test ./...

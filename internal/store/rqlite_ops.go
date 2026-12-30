@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/arkfile/SubscriptionBridge/internal/protocol"
@@ -212,8 +213,17 @@ func (t *rqTx) ClaimDueOutbound(now time.Time, lease time.Duration) (OutboundEve
 	return outboundFromVals(vals)
 }
 
+// ExpectOutboundFence aborts the write unless the outbound fence still matches.
+func (t *rqTx) ExpectOutboundFence(eventID, claimToken string, fence int64) error {
+	t.assertExists("fence_mismatch", `SELECT 1 FROM sb_outbound_events WHERE event_id=? AND delivery_state='pending' AND claim_token=? AND fencing_token=?`, eventID, claimToken, fence)
+	return nil
+}
+
 // CompleteOutbound marks a claimed outbound event delivered.
 func (t *rqTx) CompleteOutbound(eventID, claimToken string, fence int64, now time.Time) error {
+	if err := t.ExpectOutboundFence(eventID, claimToken, fence); err != nil {
+		return err
+	}
 	t.enqueue(`UPDATE sb_outbound_events SET delivery_state='delivered', delivered_at=?, next_attempt_at=NULL, claim_token=NULL, lease_until=NULL, attempt_count=attempt_count+1
 		WHERE event_id=? AND delivery_state='pending' AND claim_token=? AND fencing_token=?`, formatTime(now), eventID, claimToken, fence)
 	return nil
@@ -221,6 +231,9 @@ func (t *rqTx) CompleteOutbound(eventID, claimToken string, fence int64, now tim
 
 // RetryOutbound schedules a claimed outbound event for another attempt.
 func (t *rqTx) RetryOutbound(eventID, claimToken string, fence int64, next time.Time, errClass string) error {
+	if err := t.ExpectOutboundFence(eventID, claimToken, fence); err != nil {
+		return err
+	}
 	t.enqueue(`UPDATE sb_outbound_events SET next_attempt_at=?, last_error_class=?, claim_token=NULL, lease_until=NULL, attempt_count=attempt_count+1
 		WHERE event_id=? AND delivery_state='pending' AND claim_token=? AND fencing_token=?`, formatTime(next), errClass, eventID, claimToken, fence)
 	return nil
@@ -228,6 +241,9 @@ func (t *rqTx) RetryOutbound(eventID, claimToken string, fence int64, next time.
 
 // DeadLetterOutbound terminals a claimed outbound event after a deterministic 4xx.
 func (t *rqTx) DeadLetterOutbound(eventID, claimToken string, fence int64, now time.Time, errClass string) error {
+	if err := t.ExpectOutboundFence(eventID, claimToken, fence); err != nil {
+		return err
+	}
 	t.enqueue(`UPDATE sb_outbound_events SET delivery_state='dead_lettered', dead_lettered_at=?, next_attempt_at=NULL, claim_token=NULL, lease_until=NULL, last_error_class=?, attempt_count=attempt_count+1
 		WHERE event_id=? AND delivery_state='pending' AND claim_token=? AND fencing_token=?`, formatTime(now), errClass, eventID, claimToken, fence)
 	return nil
@@ -384,6 +400,9 @@ func (t *rqTx) ListDueProcessorEvents(now time.Time, limit int) ([]ProcessorEven
 
 // FinishProcessorEvent commits processing outcome if this worker still owns the lease.
 func (t *rqTx) FinishProcessorEvent(family, id, claimToken string, fence int64, state string, subRef *string, now time.Time) error {
+	if err := t.ExpectProcessorFence(family, id, claimToken, fence); err != nil {
+		return err
+	}
 	var processed any
 	if state == "processed" {
 		processed = formatTime(now)
@@ -396,6 +415,7 @@ func (t *rqTx) FinishProcessorEvent(family, id, claimToken string, fence int64, 
 
 // ReleaseProcessorLease drops a lease when this worker still owns it.
 func (t *rqTx) ReleaseProcessorLease(key, claimToken string, fence int64) error {
+	t.assertExists("fence_mismatch", `SELECT 1 FROM sb_processing_leases WHERE processing_key=? AND claim_token=? AND fencing_token=?`, key, claimToken, fence)
 	t.enqueue(`UPDATE sb_processing_leases SET status='idle', active_action_id=NULL, claim_token=NULL, lease_until=NULL, updated_at=? WHERE processing_key=? AND claim_token=? AND fencing_token=?`,
 		formatTime(t.Now()), key, claimToken, fence)
 	return nil
@@ -408,7 +428,7 @@ func (t *rqTx) InsertAction(a ScheduledAction) error {
 	if status == "" {
 		status = "pending"
 	}
-	t.enqueue(`INSERT INTO sb_scheduled_actions (action_id, action_key, subscription_ref, action_type, target_at, due_at, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+	t.enqueue(`INSERT INTO sb_scheduled_actions (action_id, action_key, subscription_ref, action_type, target_at, due_at, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(action_key) DO NOTHING`,
 		a.ActionID, a.ActionKey, a.SubscriptionRef, a.ActionType, formatTime(a.TargetAt), formatTime(a.DueAt), status, now, now)
 	return nil
 }
@@ -522,6 +542,9 @@ func (t *rqTx) ExpectActionFence(actionID, claimToken string, fence int64) error
 
 // FinishAction completes or reschedules a claimed action if the fence still matches.
 func (t *rqTx) FinishAction(actionID, claimToken string, fence int64, status string, dueAt *time.Time, errClass *string) error {
+	if err := t.ExpectActionFence(actionID, claimToken, fence); err != nil {
+		return err
+	}
 	t.enqueue(`UPDATE sb_scheduled_actions SET status=?, due_at=COALESCE(?, due_at), last_error_class=?, claim_token=NULL, lease_until=NULL, updated_at=?
 		WHERE action_id=? AND status='running' AND claim_token=? AND fencing_token=?`,
 		status, formatNullTime(dueAt), errClass, formatTime(t.Now()), actionID, claimToken, fence)
@@ -627,13 +650,19 @@ func (t *rqTx) ListAttempts(statuses []string, limit int) ([]ChargeAttempt, erro
 	if len(statuses) == 0 {
 		statuses = []string{"uncertain", "manual_review", "running", "prepared"}
 	}
-	qr, err := t.store.query(t.ctx, `SELECT `+attemptCols+` FROM sb_charge_attempts ORDER BY created_at DESC LIMIT ?`, limit)
+	if limit <= 0 {
+		limit = 200
+	}
+	placeholders := strings.Repeat("?,", len(statuses))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(statuses)+1)
+	for _, status := range statuses {
+		args = append(args, status)
+	}
+	args = append(args, limit)
+	qr, err := t.store.query(t.ctx, `SELECT `+attemptCols+` FROM sb_charge_attempts WHERE status IN (`+placeholders+`) ORDER BY created_at DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
-	}
-	allow := map[string]bool{}
-	for _, s := range statuses {
-		allow[s] = true
 	}
 	var out []ChargeAttempt
 	for qr.Next() {
@@ -645,11 +674,15 @@ func (t *rqTx) ListAttempts(statuses []string, limit int) ([]ChargeAttempt, erro
 		if err != nil {
 			return nil, err
 		}
-		if allow[a.Status] {
-			out = append(out, a)
-		}
+		out = append(out, a)
 	}
 	return out, nil
+}
+
+// ExpectAttemptFence aborts the write unless the attempt fence still matches.
+func (t *rqTx) ExpectAttemptFence(attemptID, claimToken string, fence int64) error {
+	t.assertExists("fence_mismatch", `SELECT 1 FROM sb_charge_attempts WHERE attempt_id=? AND status='running' AND claim_token=? AND fencing_token=?`, attemptID, claimToken, fence)
+	return nil
 }
 
 // UpdateAttempt writes charge-attempt status and provider correlation.

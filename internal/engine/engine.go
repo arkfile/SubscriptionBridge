@@ -110,7 +110,13 @@ func (e *Engine) StartCheckout(ctx context.Context, token string) (StartResult, 
 		existing = c
 		return nil
 	})
-	if err != nil {
+	if errors.Is(err, store.ErrConflict) {
+		existing, err = e.loadCheckout(ctx, claims.CheckoutID)
+		if err != nil {
+			return StartResult{}, err
+		}
+		found = true
+	} else if err != nil {
 		return StartResult{}, err
 	}
 	if found {
